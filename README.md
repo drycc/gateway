@@ -6,7 +6,7 @@ Drycc (pronounced DAY-iss) Workflow is an open source Platform as a Service (Paa
 
 ## Prerequisites
 
-- Kubernetes 1.19+
+- Kubernetes 1.34+ (Envoy Gateway v1.10 compatibility baseline)
 - Helm 4.0+
 - Gateway API standard channel v1.6+ (installed by the workflow installer)
 - Envoy Gateway as the GatewayClass implementation (GatewayNamespace mode)
