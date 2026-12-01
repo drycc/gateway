@@ -7,9 +7,13 @@ Drycc (pronounced DAY-iss) Workflow is an open source Platform as a Service (Paa
 ## Prerequisites
 
 - Kubernetes 1.19+
-- Helm 3.2.0+
-- Gateway API 0.5.1+
+- Helm 4.0+
+- Gateway API standard channel v1.6+ (installed by the workflow installer)
+- Envoy Gateway as the GatewayClass implementation (GatewayNamespace mode)
 
 ## Description
 
-Drycc Gateway is a gateway chart that integrates cert-manager.
+Drycc Gateway is a gateway chart that integrates cert-manager. All routes
+use the Gateway API GA `v1` apiVersions; the data plane is provided by
+Envoy Gateway, which provisions one Envoy proxy per Gateway in the
+Gateway's own namespace.
