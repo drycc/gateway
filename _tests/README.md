@@ -42,8 +42,10 @@ shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 Envoy Gateway install helpers, and the Gateway API status check steps),
 mirroring the Passport/Controller harness conventions. The core profile
 runs `install`, `programming`, then `http-routing`; the extended profile
-appends `tls` (cert-manager issuance and HTTPS routing). The upgrade
-scenario lands in a later task.
+appends `upgrade` (route add/remove idempotency) then `tls` (cert-manager
+issuance and HTTPS routing). `upgrade` runs before `tls` so the chart
+upgrades it performs (cert-manager off) never revert the test-only
+selfSigned Issuer the `tls` scenario substitutes.
 
 The `install` scenario matches Workflow `install_gateway`:
 
@@ -99,6 +101,38 @@ and not merely HTTP 200. The negative request with an unknown Host
 (`nope.example.test`) must return `404`
 (`curl -s -o /dev/null -w '%{http_code}'`); any other code fails with the
 code and response body.
+
+The `upgrade` scenario (extended profile) asserts route add/remove
+idempotency. It is self-contained: the base install helpers are idempotent,
+so `E2E_ONLY=upgrade` works on a fresh cluster as well as after the core
+scenarios. It installs the base chart plus a second echo backend
+(`_tests/echo-2.yaml`, Deployment/Service `e2e-echo-2:8080`,
+`-text=e2e-echo-2`), then runs the add/remove pair **twice**:
+
+1. **Add**: `upgrade_chart` runs `helm upgrade --install gateway
+   charts/gateway -f _tests/values-upgrade.yaml --wait --timeout 10m`.
+   `values-upgrade.yaml` keeps `e2e-echo` and adds `e2e-echo-2` (HTTP,
+   `echo2.example.test`), with `global.certManagerEnabled: false`. Bounded
+   waits assert the Gateway stays Accepted/Programmed
+   (`wait_gateway_programmed`) and `HTTPRoute/e2e-echo-2` parents are all
+   Accepted/ResolvedRefs (`httproute_parents_ready e2e-echo-2`). Live traffic
+   through the Envoy forward must return `e2e-echo-2` for
+   `Host: echo2.example.test` and still return `e2e-echo` for the surviving
+   app (`assert_http_body`).
+2. **Remove**: `upgrade_chart` runs the same upgrade with `_tests/values.yaml`
+   (the second app dropped). Bounded waits assert `HTTPRoute/e2e-echo-2` is
+   gone (`httproute_absent`, true only on NotFound), the Gateway stays
+   Programmed, and the surviving `HTTPRoute/e2e-echo` is still
+   Accepted/ResolvedRefs and carries the chart's `release=gateway` label
+   (`httproute_owned_by_release`) — the ownership half of the idempotency
+   check. Live traffic must still return `e2e-echo`, and the removed
+   `Host: echo2.example.test` must now 404 (`assert_http_404`), proving the
+   route is gone from the data plane, not just the API.
+
+Repeating the pair twice proves successive `helm upgrade`s cause no ownership
+or programming regression. The second backend is applied with `kubectl` (not
+Helm), so it persists across rounds; only the chart's HTTPRoute and
+ListenerSet listener are added and removed.
 
 The `tls` scenario (extended profile) asserts cert-manager issuance and live
 HTTPS routing. It is self-contained: the base install helpers
@@ -228,5 +262,11 @@ GatewayNamespace mode, image preloads), the routing helpers
 Gateway API flag, `CM_CHARTS_URL`, `install_chart_tls` values,
 `use_test_issuer` selfSigned substitution, the Certificate/Secret/ListenerSet/
 HTTPRoute TLS status steps, `port_forward_envoy_tls` 18443:443 forward and
-HTTP-forward replacement), and the orchestrator `--list`/unknown-scenario
-behavior.
+HTTP-forward replacement), the upgrade helpers (`upgrade_chart` values and
+`--wait --timeout 10m`, `install_echo_backend_2` preload/apply/rollout,
+`echo_expected_text` reading a named manifest, the parameterized
+`httproute_parents_ready`, `httproute_absent` NotFound-only deletion,
+`httproute_owned_by_release` release-label ownership,
+`gateway_accepted_programmed`/`wait_gateway_programmed`, and the
+`assert_http_body`/`assert_http_404` traffic checks), and the orchestrator
+`--list`/unknown-scenario behavior.

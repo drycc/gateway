@@ -1,0 +1,23 @@
+# Live E2E values for the upgrade scenario: the base echo app plus a second
+# app (e2e-echo-2) that helm upgrade adds and then removes. cert-manager stays
+# off so the upgrade never touches the chart's TLS resources; the upgrade
+# scenario runs before tls in the extended profile for the same reason.
+gatewayClass: eg
+
+global:
+  platformDomain: example.test
+  certManagerEnabled: false
+
+apps:
+- name: e2e-echo
+  hostname: echo.example.test
+  protocol: HTTP
+  services:
+  - name: e2e-echo
+    port: 8080
+- name: e2e-echo-2
+  hostname: echo2.example.test
+  protocol: HTTP
+  services:
+  - name: e2e-echo-2
+    port: 8080

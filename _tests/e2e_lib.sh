@@ -223,6 +223,15 @@ install_echo_backend() {
   kubectl -n "$E2E_NAMESPACE" rollout status deployment/e2e-echo --timeout=300s
 }
 
+# install_echo_backend_2 installs the second echo backend the upgrade scenario
+# adds. It reuses the same pinned image (already preloaded by the base install)
+# and serves a distinct -text body so the two apps are distinguishable.
+install_echo_backend_2() {
+  kind_load_image "$ECHO_IMAGE"
+  kubectl apply -f "$REPO_ROOT/_tests/echo-2.yaml"
+  kubectl -n "$E2E_NAMESPACE" rollout status deployment/e2e-echo-2 --timeout=300s
+}
+
 # install_cert_manager installs cert-manager with Gateway API support. The
 # controller watches Gateway resources when gatewayAPI.enabled=true, so the
 # Gateway API CRDs must already exist (install_gateway_crds runs first). Its
@@ -251,6 +260,19 @@ install_chart_tls() {
   helm upgrade --install gateway "$REPO_ROOT/charts/gateway" \
     -n "$E2E_NAMESPACE" --create-namespace \
     -f "$REPO_ROOT/_tests/values-tls.yaml"
+}
+
+# upgrade_chart <values-file>: helm upgrade --install the chart with the given
+# values file, waiting for the release to converge. The upgrade scenario uses
+# it to add the second app (values-upgrade.yaml) and to remove it again
+# (values.yaml); --wait blocks until the rendered resources are ready so the
+# subsequent status/traffic assertions observe a settled release.
+upgrade_chart() {
+  local values=$1
+  log "upgrade charts/gateway in $E2E_NAMESPACE with $(basename "$values")"
+  helm upgrade --install gateway "$REPO_ROOT/charts/gateway" \
+    -n "$E2E_NAMESPACE" --create-namespace \
+    -f "$values" --wait --timeout 10m
 }
 
 # use_test_issuer: TEST-ONLY issuer substitution. The chart ships an ACME
@@ -296,6 +318,17 @@ gateway_accepted_programmed() {
   [ "$accepted" = "True" ] && [ "$programmed" = "True" ]
 }
 
+# wait_gateway_programmed <context> [timeout]: bounded wait (default 300s) for
+# the Gateway to stay Accepted=True and Programmed=True after a chart change.
+# The context names the step (e.g. "after adding e2e-echo-2 ") in the failure
+# message. The upgrade scenario calls it after every add/remove so a
+# programming regression fails loudly rather than silently.
+wait_gateway_programmed() {
+  local context=$1 timeout=${2:-300}
+  wait_for "$timeout" gateway_accepted_programmed \
+    || fail "Gateway/drycc-gateway not Accepted=True and Programmed=True ${context}within ${timeout}s"
+}
+
 listenerset_accepted_with_echo_listener() {
   kubectl -n "$E2E_NAMESPACE" get listenerset drycc-listenerset -o json 2> /dev/null \
     | python3 -c '
@@ -309,8 +342,12 @@ sys.exit(0 if "http-80-e2e-echo" in names else 1)
 '
 }
 
+# httproute_parents_ready [name]: every parent of the named HTTPRoute (default
+# e2e-echo) is Accepted and ResolvedRefs. The upgrade scenario asserts the
+# added e2e-echo-2 route with the same step.
 httproute_parents_ready() {
-  kubectl -n "$E2E_NAMESPACE" get httproute e2e-echo -o json 2> /dev/null \
+  local name=${1:-e2e-echo}
+  kubectl -n "$E2E_NAMESPACE" get httproute "$name" -o json 2> /dev/null \
     | python3 -c '
 import json, sys
 route = json.load(sys.stdin)
@@ -322,6 +359,24 @@ for parent in parents:
     if conds.get("Accepted") != "True" or conds.get("ResolvedRefs") != "True":
         sys.exit(1)
 '
+}
+
+# httproute_absent <name>: true only when the API reports the HTTPRoute
+# NotFound. A present route or any other API error keeps the bounded wait
+# polling, so a transient failure can never falsely assert deletion.
+httproute_absent() {
+  local name=$1 out
+  out=$(kubectl -n "$E2E_NAMESPACE" get httproute "$name" 2>&1) && return 1
+  printf '%s' "$out" | grep -q 'NotFound'
+}
+
+# httproute_owned_by_release <name>: the route still carries the chart's
+# release label (release=gateway), proving Helm — not another actor — owns it
+# after an upgrade. This is the ownership half of the idempotency assertion.
+httproute_owned_by_release() {
+  local name=$1
+  [ "$(kubectl -n "$E2E_NAMESPACE" get httproute "$name" \
+    -o jsonpath='{.metadata.labels.release}' 2> /dev/null)" = "gateway" ]
 }
 
 # certificate_ready: Certificate/drycc-auto-tls has Ready=True. With the
@@ -431,13 +486,15 @@ envoy_service() {
   printf '%s\n' "$names"
 }
 
-# echo_expected_text: the exact body the echo backend serves, read from the
-# -text argument in _tests/echo.yaml so the assertion can never drift from
-# what the backend was actually started with.
+# echo_expected_text [manifest]: the exact body an echo backend serves, read
+# from the -text argument in the named _tests manifest (default echo.yaml) so
+# the assertion can never drift from what the backend was actually started
+# with. The upgrade scenario reads echo-2.yaml for the second app.
 echo_expected_text() {
+  local manifest=${1:-echo.yaml}
   local text
-  text=$(sed -n 's/^[[:space:]]*- -text=//p' "$REPO_ROOT/_tests/echo.yaml")
-  [ -n "$text" ] || fail "no -text argument found in $REPO_ROOT/_tests/echo.yaml"
+  text=$(sed -n 's/^[[:space:]]*- -text=//p' "$REPO_ROOT/_tests/$manifest")
+  [ -n "$text" ] || fail "no -text argument found in $REPO_ROOT/_tests/$manifest"
   printf '%s\n' "$text"
 }
 
@@ -480,6 +537,53 @@ stop_port_forward() {
     wait "$PORT_FORWARD_PID" 2> /dev/null || true
     PORT_FORWARD_PID=
   fi
+}
+
+# assert_http_body <hostname> <expected> <context>: GET / through the forwarded
+# Envoy HTTP port with the given Host header must return exactly <expected>.
+# If the forward died (a rollout can kill it), restart and retry once. Shared
+# by http-routing and the upgrade scenario so the positive assertion is
+# identical everywhere.
+assert_http_body() {
+  local hostname=$1 expected=$2 context=$3
+  local body
+  if ! body=$(curl -fsS --max-time 10 -H "Host: $hostname" \
+    "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" 2> "$E2E_TMP/http-curl.err"); then
+    warn "$context: request failed; restarting port-forward and retrying"
+    restart_port_forward
+    body=$(curl -fsS --max-time 10 -H "Host: $hostname" \
+      "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" 2> "$E2E_TMP/http-curl.err") \
+      || fail "$context: GET / with Host $hostname failed: $(cat "$E2E_TMP/http-curl.err")"
+  fi
+  # http-echo terminates the text with a newline; command substitution strips
+  # it, so compare the body to the exact -text string.
+  if [ "$body" != "$expected" ]; then
+    fail "$context: body mismatch for Host $hostname: expected '$expected', got '$body'"
+  fi
+  log "$context: Host $hostname returned '$expected'"
+}
+
+# assert_http_404 <hostname> <context>: a hostname with no programmed route
+# must be rejected with 404 through the forwarded Envoy HTTP port. Restarts the
+# forward once if it cannot connect. The upgrade scenario uses it to prove a
+# removed app's hostname is gone from the data plane, not just the API.
+assert_http_404() {
+  local hostname=$1 context=$2
+  local code body
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+    -H "Host: $hostname" "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/") || code=000
+  if [ "$code" = "000" ]; then
+    warn "$context: could not connect; restarting port-forward and retrying"
+    restart_port_forward
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+      -H "Host: $hostname" "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/") || code=000
+  fi
+  if [ "$code" != "404" ]; then
+    body=$(curl -s --max-time 10 -H "Host: $hostname" \
+      "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" 2> /dev/null || true)
+    fail "$context: Host $hostname expected HTTP 404, got $code (body: $body)"
+  fi
+  log "$context: Host $hostname returned 404"
 }
 
 # Local port the Envoy data-plane Service port 443 is forwarded to. The tls

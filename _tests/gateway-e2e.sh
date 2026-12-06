@@ -53,11 +53,12 @@ export PATH="$E2E_TMP/bin:$PATH"
 
 # Scenario registry. Core covers the Envoy Gateway install, the Gateway API
 # programming assertions, and live HTTP routing through Envoy. Extended adds
-# the tls scenario (cert-manager issuance + HTTPS routing); the upgrade
-# scenario lands in a later task. Scenario names map to scenario_<name>
-# functions below.
+# upgrade (route add/remove idempotency) then tls (cert-manager issuance +
+# HTTPS routing). upgrade runs before tls so the test-only selfSigned Issuer
+# the tls scenario substitutes is never reverted by a later helm upgrade.
+# Scenario names map to scenario_<name> functions below.
 CORE_SCENARIOS=(install programming http-routing)
-EXTENDED_SCENARIOS=(tls)
+EXTENDED_SCENARIOS=(upgrade tls)
 
 scenario_install() {
   install_gateway_crds
@@ -86,42 +87,68 @@ scenario_programming() {
 }
 
 scenario_http_routing() {
-  local expected body code negative_body
+  local expected
   expected=$(echo_expected_text)
   port_forward_envoy
-
-  # Positive: the echo hostname must return the exact backend body. If the
-  # forward died (a rollout can kill it), restart and retry once.
-  if ! body=$(curl -fsS --max-time 10 -H 'Host: echo.example.test' \
-    "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" 2> "$E2E_TMP/echo-curl.err"); then
-    warn "echo request failed; restarting port-forward and retrying"
-    restart_port_forward
-    body=$(curl -fsS --max-time 10 -H 'Host: echo.example.test' \
-      "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" 2> "$E2E_TMP/echo-curl.err") \
-      || fail "GET / with Host echo.example.test failed: $(cat "$E2E_TMP/echo-curl.err")"
-  fi
-  # http-echo terminates the text with a newline; command substitution
-  # strips it, so compare the body to the exact -text string.
-  if [ "$body" != "$expected" ]; then
-    fail "echo body mismatch for Host echo.example.test: expected '$expected', got '$body'"
-  fi
-  log "Host echo.example.test returned the echo body '$expected'"
-
+  # Positive: the echo hostname must return the exact backend body.
+  assert_http_body echo.example.test "$expected" "http-routing"
   # Negative: an unknown hostname must be rejected with 404.
-  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
-    -H 'Host: nope.example.test' "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/") || code=000
-  if [ "$code" = "000" ]; then
-    warn "negative request could not connect; restarting port-forward and retrying"
-    restart_port_forward
-    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
-      -H 'Host: nope.example.test' "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/") || code=000
-  fi
-  if [ "$code" != "404" ]; then
-    negative_body=$(curl -s --max-time 10 -H 'Host: nope.example.test' \
-      "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" 2> /dev/null || true)
-    fail "unknown Host nope.example.test: expected HTTP 404, got $code (body: $negative_body)"
-  fi
-  log "unknown Host nope.example.test returned 404"
+  assert_http_404 nope.example.test "http-routing"
+}
+
+# scenario_upgrade: route add/remove idempotency. It is self-contained: the
+# base install helpers are idempotent, so E2E_ONLY=upgrade works on a fresh
+# cluster as well as after the core scenarios. It runs before tls in the
+# extended profile so the chart upgrades here (cert-manager off) never revert
+# the test-only selfSigned Issuer the tls scenario substitutes later.
+#
+# Each round adds a second app (e2e-echo-2) with helm upgrade, asserts its
+# HTTPRoute is Accepted/ResolvedRefs, the Gateway stays Programmed, and live
+# traffic reaches both apps; then removes it again, asserts the route is gone
+# (NotFound), the surviving app keeps its Helm release label and programming,
+# and the removed hostname now 404s. The add/remove pair runs twice to prove
+# repeated upgrades cause no ownership or programming regression.
+scenario_upgrade() {
+  install_gateway_crds
+  install_envoy_gateway
+  install_gateway_class
+  install_chart
+  install_echo_backend
+  install_echo_backend_2
+
+  wait_gateway_programmed "after base install "
+  wait_for 300 envoy_dataplane_ready \
+    || fail "Envoy data-plane Deployment/Service not Ready after base install within 300s"
+  local expected expected2
+  expected=$(echo_expected_text)
+  expected2=$(echo_expected_text echo-2.yaml)
+  port_forward_envoy
+
+  local round
+  for round in 1 2; do
+    log "upgrade round $round: add e2e-echo-2"
+    upgrade_chart "$REPO_ROOT/_tests/values-upgrade.yaml"
+    wait_gateway_programmed "after adding e2e-echo-2 (round $round) "
+    wait_for 300 httproute_parents_ready e2e-echo-2 \
+      || fail "HTTPRoute/e2e-echo-2 parents not all Accepted=True and ResolvedRefs=True within 300s (round $round add)"
+    log "HTTPRoute/e2e-echo-2 all parents Accepted=True ResolvedRefs=True (round $round)"
+    assert_http_body echo2.example.test "$expected2" "upgrade round $round add"
+    assert_http_body echo.example.test "$expected" "upgrade round $round add (surviving app)"
+
+    log "upgrade round $round: remove e2e-echo-2"
+    upgrade_chart "$REPO_ROOT/_tests/values.yaml"
+    wait_gateway_programmed "after removing e2e-echo-2 (round $round) "
+    wait_for 300 httproute_absent e2e-echo-2 \
+      || fail "HTTPRoute/e2e-echo-2 still present within 300s after removal (round $round)"
+    log "HTTPRoute/e2e-echo-2 deleted (round $round)"
+    wait_for 300 httproute_parents_ready e2e-echo \
+      || fail "HTTPRoute/e2e-echo parents not all Accepted=True and ResolvedRefs=True within 300s (round $round remove)"
+    wait_for 60 httproute_owned_by_release e2e-echo \
+      || fail "HTTPRoute/e2e-echo lost the gateway release label within 60s (round $round remove)"
+    log "HTTPRoute/e2e-echo still Accepted/ResolvedRefs and owned by release gateway (round $round)"
+    assert_http_body echo.example.test "$expected" "upgrade round $round remove"
+    assert_http_404 echo2.example.test "upgrade round $round remove"
+  done
 }
 
 # scenario_tls: cert-manager issuance and live HTTPS routing. It is

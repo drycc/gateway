@@ -36,6 +36,13 @@
 #     selfSigned one; the Certificate/Secret/ListenerSet/HTTPRoute TLS status
 #     steps; port_forward_envoy_tls forwards 18443:443 and replaces the HTTP
 #     forward.
+#   - the upgrade helpers: upgrade_chart helm-upgrades with a given values
+#     file (--wait --timeout 10m); install_echo_backend_2 preloads/applies/
+#     waits the second backend; echo_expected_text reads a named manifest;
+#     httproute_parents_ready is parameterized by route name; httproute_absent
+#     distinguishes NotFound from present/other errors; httproute_owned_by_release
+#     checks the chart release label; gateway_accepted_programmed and
+#     wait_gateway_programmed; assert_http_body/assert_http_404 routing checks.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation; the sourced library (cleanup/setup_kind) reads
@@ -1171,6 +1178,278 @@ envoy_https_responding_sends_sni() {
 check "envoy_https_responding probes with SNI echo.example.test (--resolve)" \
   envoy_https_responding_sends_sni
 
+# ---------------------------------------------------------- upgrade helpers
+
+# upgrade_chart helm-upgrades the chart with the given values file and waits
+# for convergence (--wait --timeout 10m), into the gateway namespace.
+upgrade_chart_uses_values_and_waits() {
+  local dir="$TEST_TMP/upgrade-chart"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    upgrade_chart "$TEST_TMP/fake-repo/_tests/values-upgrade.yaml"
+  ) > /dev/null 2>&1 || return 1
+  grep -q "^helm upgrade --install gateway $TEST_TMP/fake-repo/charts/gateway -n drycc-gateway --create-namespace -f $TEST_TMP/fake-repo/_tests/values-upgrade.yaml --wait --timeout 10m$" "$dir/helm.log"
+}
+
+# install_echo_backend_2 preloads the pinned echo image, applies echo-2.yaml,
+# and waits for the e2e-echo-2 rollout.
+install_echo_backend_2_preloads_applies_waits() {
+  local dir="$TEST_TMP/install-echo2"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    install_echo_backend_2
+  ) > /dev/null 2>&1 || return 1
+  grep -q "^kind load image-archive $E2E_TMP/docker.io_hashicorp_http-echo_0.2.3.tar --name drycc-gateway-e2e-test$" "$dir/kind.log" || return 1
+  grep -q "^kubectl apply -f $TEST_TMP/fake-repo/_tests/echo-2.yaml$" "$dir/kubectl.log" || return 1
+  grep -q '^kubectl -n drycc-gateway rollout status deployment/e2e-echo-2 --timeout=300s$' "$dir/kubectl.log"
+}
+
+# echo_expected_text reads the -text body from a named manifest, so the second
+# backend's assertion can never drift from what it was started with.
+echo_expected_text_reads_second_manifest() {
+  local dir="$TEST_TMP/routing-echo2-text"
+  mkdir -p "$dir/_tests"
+  cat > "$dir/_tests/echo-2.yaml" << 'YAML'
+        args:
+        - -text=e2e-echo-2
+        - -listen=:8080
+YAML
+  (
+    REPO_ROOT="$dir"
+    [ "$(echo_expected_text echo-2.yaml)" = "e2e-echo-2" ]
+  )
+}
+
+# make_upgrade_status_sandbox <dir>: a fake kubectl answering the gateway,
+# httproute, and listenerset queries the upgrade status steps use. No cluster
+# is contacted. FAKE_HTTPROUTE_EXISTS=1 present, 0 NotFound, anything else a
+# non-NotFound error (so httproute_absent must keep waiting, not claim gone).
+make_upgrade_status_sandbox() {
+  local dir=$1
+  mkdir -p "$dir"
+  : > "$dir/kubectl.log"
+  local tool
+  for tool in bash cat env grep mkdir python3 rm sleep; do
+    ln -sf "$(command -v "$tool")" "$dir/$tool"
+  done
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+if [ "\$1" = "-n" ] && [ "\$3" = "get" ]; then
+  case "\$4" in
+    gateway)
+      case "\$*" in
+        *Accepted*) printf '%s' "\${FAKE_GW_ACCEPTED:-True}" ;;
+        *Programmed*) printf '%s' "\${FAKE_GW_PROGRAMMED:-True}" ;;
+      esac
+      ;;
+    httproute)
+      case "\$*" in
+        *'labels.release'*) printf '%s' "\${FAKE_RELEASE_LABEL:-gateway}" ;;
+        *'-o json') printf '%s' "\${FAKE_HTTPROUTE_JSON:-}" ;;
+        *)
+          case "\${FAKE_HTTPROUTE_EXISTS:-1}" in
+            1) printf 'NAME\n'; exit 0 ;;
+            0) printf 'Error from server (NotFound): httproutes.gateway.networking.k8s.io "%s" not found\n' "\$5" >&2; exit 1 ;;
+            *) printf 'Unable to connect to the server: connection refused\n' >&2; exit 1 ;;
+          esac
+          ;;
+      esac
+      ;;
+    listenerset) printf '%s' "\${FAKE_LISTENERSET_JSON:-}" ;;
+  esac
+fi
+exit 0
+EOF
+  chmod +x "$dir/kubectl"
+}
+
+# httproute_parents_ready is parameterized by route name (default e2e-echo);
+# the upgrade scenario asserts the added e2e-echo-2 route's parents.
+httproute_parents_ready_parameterized() {
+  local dir="$TEST_TMP/upgrade-route-parents"
+  make_upgrade_status_sandbox "$dir"
+  (
+    export PATH="$dir"
+    E2E_NAMESPACE=drycc-gateway
+    export FAKE_HTTPROUTE_JSON='{"status":{"parents":[{"parentRef":{"sectionName":"http-80-e2e-echo-2"},"conditions":[{"type":"Accepted","status":"True"},{"type":"ResolvedRefs","status":"True"}]}]}}'
+    httproute_parents_ready e2e-echo-2 || exit 1
+    export FAKE_HTTPROUTE_JSON='{"status":{"parents":[{"parentRef":{"sectionName":"http-80-e2e-echo-2"},"conditions":[{"type":"Accepted","status":"False"},{"type":"ResolvedRefs","status":"True"}]}]}}'
+    ! httproute_parents_ready e2e-echo-2 || exit 1
+    export FAKE_HTTPROUTE_JSON='{"status":{"parents":[]}}'
+    ! httproute_parents_ready e2e-echo-2
+  ) || return 1
+  grep -q 'get httproute e2e-echo-2 -o json' "$dir/kubectl.log"
+}
+
+# httproute_absent is true only on NotFound: a present route or a non-NotFound
+# API error must keep the bounded wait polling, never falsely claim deletion.
+httproute_absent_notfound_vs_present_vs_error() {
+  local dir="$TEST_TMP/upgrade-route-absent"
+  make_upgrade_status_sandbox "$dir"
+  (
+    export PATH="$dir"
+    E2E_NAMESPACE=drycc-gateway
+    export FAKE_HTTPROUTE_EXISTS=0
+    httproute_absent e2e-echo-2 || exit 1
+    export FAKE_HTTPROUTE_EXISTS=1
+    ! httproute_absent e2e-echo-2 || exit 1
+    export FAKE_HTTPROUTE_EXISTS=error
+    ! httproute_absent e2e-echo-2
+  )
+}
+
+# httproute_owned_by_release proves the surviving route still carries the
+# chart's release label (Helm ownership), not another actor's.
+httproute_owned_by_release_checks_label() {
+  local dir="$TEST_TMP/upgrade-route-owned"
+  make_upgrade_status_sandbox "$dir"
+  (
+    export PATH="$dir"
+    E2E_NAMESPACE=drycc-gateway
+    export FAKE_RELEASE_LABEL=gateway
+    httproute_owned_by_release e2e-echo || exit 1
+    export FAKE_RELEASE_LABEL=other
+    ! httproute_owned_by_release e2e-echo
+  )
+}
+
+gateway_accepted_programmed_true_and_false() {
+  local dir="$TEST_TMP/upgrade-gw-cond"
+  make_upgrade_status_sandbox "$dir"
+  (
+    export PATH="$dir"
+    E2E_NAMESPACE=drycc-gateway
+    export FAKE_GW_ACCEPTED=True FAKE_GW_PROGRAMMED=True
+    gateway_accepted_programmed || exit 1
+    export FAKE_GW_PROGRAMMED=False
+    ! gateway_accepted_programmed || exit 1
+    export FAKE_GW_ACCEPTED=False FAKE_GW_PROGRAMMED=True
+    ! gateway_accepted_programmed
+  )
+}
+
+# wait_gateway_programmed succeeds immediately when programmed, and fails
+# (naming the context) when not. The failure path uses timeout 0 so the unit
+# test never blocks for the production 300s deadline.
+wait_gateway_programmed_success_and_failure() {
+  local dir="$TEST_TMP/upgrade-gw-wait" status
+  make_upgrade_status_sandbox "$dir"
+  (
+    export PATH="$dir"
+    E2E_NAMESPACE=drycc-gateway
+    export FAKE_GW_ACCEPTED=True FAKE_GW_PROGRAMMED=True
+    wait_gateway_programmed "after add "
+  ) > /dev/null 2>&1 || return 1
+  (
+    export PATH="$dir"
+    E2E_NAMESPACE=drycc-gateway
+    CLUSTER=drycc-gateway-e2e-test
+    KUBECONFIG="$dir/no-such-kubeconfig"
+    export FAKE_GW_ACCEPTED=True FAKE_GW_PROGRAMMED=False
+    wait_gateway_programmed "after remove " 0
+  ) > /dev/null 2>&1
+  status=$?
+  [ "$status" -ne 0 ]
+}
+
+# make_assert_sandbox <dir>: a fake curl that prints FAKE_CURL_BODY for a body
+# request and FAKE_CURL_CODE for a -w '%{http_code}' request, exiting
+# FAKE_CURL_EXIT. restart_port_forward is stubbed by the caller when needed.
+make_assert_sandbox() {
+  local dir=$1
+  mkdir -p "$dir"
+  : > "$dir/curl.log"
+  local tool
+  for tool in bash cat env grep mkdir rm; do
+    ln -sf "$(command -v "$tool")" "$dir/$tool"
+  done
+  cat > "$dir/curl" << EOF
+#!/usr/bin/env bash
+printf 'curl %s\n' "\$*" >> "$dir/curl.log"
+case "\$*" in
+  *'%{http_code}'*) printf '%s' "\${FAKE_CURL_CODE:-404}" ;;
+  *) printf '%s' "\${FAKE_CURL_BODY:-}" ;;
+esac
+exit "\${FAKE_CURL_EXIT:-0}"
+EOF
+  chmod +x "$dir/curl"
+}
+
+assert_http_body_matches_and_mismatches() {
+  local dir="$TEST_TMP/assert-body" status
+  make_assert_sandbox "$dir"
+  (
+    export PATH="$dir"
+    PORT_FORWARD_LOCAL_PORT=18080
+    E2E_TMP="$dir"
+    export FAKE_CURL_BODY="e2e-echo-2" FAKE_CURL_EXIT=0
+    assert_http_body echo2.example.test "e2e-echo-2" "ctx"
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'Host: echo2.example.test' "$dir/curl.log" || return 1
+  (
+    export PATH="$dir"
+    PORT_FORWARD_LOCAL_PORT=18080
+    E2E_TMP="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    KUBECONFIG="$dir/no-such-kubeconfig"
+    export FAKE_CURL_BODY="wrong" FAKE_CURL_EXIT=0
+    assert_http_body echo2.example.test "e2e-echo-2" "ctx"
+  ) > /dev/null 2>&1
+  status=$?
+  [ "$status" -ne 0 ]
+}
+
+assert_http_404_passes_and_fails() {
+  local dir="$TEST_TMP/assert-404" status
+  make_assert_sandbox "$dir"
+  (
+    export PATH="$dir"
+    PORT_FORWARD_LOCAL_PORT=18080
+    E2E_TMP="$dir"
+    export FAKE_CURL_CODE=404 FAKE_CURL_EXIT=0
+    assert_http_404 echo2.example.test "ctx"
+  ) > /dev/null 2>&1 || return 1
+  (
+    export PATH="$dir"
+    PORT_FORWARD_LOCAL_PORT=18080
+    E2E_TMP="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    KUBECONFIG="$dir/no-such-kubeconfig"
+    export FAKE_CURL_CODE=200 FAKE_CURL_EXIT=0
+    assert_http_404 echo2.example.test "ctx"
+  ) > /dev/null 2>&1
+  status=$?
+  [ "$status" -ne 0 ]
+}
+
+check "upgrade_chart helm-upgrades with the given values file (--wait --timeout 10m)" \
+  upgrade_chart_uses_values_and_waits
+check "install_echo_backend_2 preloads, applies echo-2.yaml, waits rollout" \
+  install_echo_backend_2_preloads_applies_waits
+check "echo_expected_text reads the -text body from a named manifest" \
+  echo_expected_text_reads_second_manifest
+check "httproute_parents_ready is parameterized by route name" \
+  httproute_parents_ready_parameterized
+check "httproute_absent is true only on NotFound, not present/other errors" \
+  httproute_absent_notfound_vs_present_vs_error
+check "httproute_owned_by_release checks the chart release label" \
+  httproute_owned_by_release_checks_label
+check "gateway_accepted_programmed reflects both conditions" \
+  gateway_accepted_programmed_true_and_false
+check "wait_gateway_programmed succeeds when programmed, fails naming context" \
+  wait_gateway_programmed_success_and_failure
+check "assert_http_body passes on exact body, fails on mismatch" \
+  assert_http_body_matches_and_mismatches
+check "assert_http_404 passes on 404, fails on any other code" \
+  assert_http_404_passes_and_fails
+
 # ------------------------------------------------------------- orchestrator
 
 # The orchestrator must list the registered core scenarios, and must
@@ -1190,7 +1469,7 @@ orchestrator_extended_list_ok() {
     2> /dev/null)
   status=$?
   [ "$status" -eq 0 ] || return 1
-  [ "$out" = $'install\nprogramming\nhttp-routing\ntls' ]
+  [ "$out" = $'install\nprogramming\nhttp-routing\nupgrade\ntls' ]
 }
 
 orchestrator_unknown_scenario_fails() {
