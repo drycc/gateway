@@ -296,3 +296,57 @@ The `type: e2e` agent must already provide `podman`, `kind`, `kubectl`, `helm`,
 `python3`, and nested-container support (kind nodes run inside the agent). The
 pipelines assume a provisioned runner; they never create or configure one.
 Extended runs need more CPU and memory than the core profile.
+
+## Verification evidence
+
+Recorded on **2026-12-06** at commit **`e60b070`** (branch `feat/gateway-e2e`),
+on a rootless podman host (16 CPUs, ~60 GiB RAM, cgroup v2). Each e2e run
+created a fresh per-run kind cluster, deleted by the harness afterwards.
+
+Commands and results:
+
+| Command | Result |
+|---|---|
+| `_tests/test-render.sh` | PASS (10 unit tests; default + cert-manager render assertions) |
+| `PROFILE=core _tests/gateway-e2e.sh` | PASS (`install`, `programming`, `http-routing`); exit 0, 72 s wall |
+| `PROFILE=extended _tests/gateway-e2e.sh` | PASS (`install`, `programming`, `http-routing`, `upgrade`, `tls`); exit 0, 132 s wall |
+
+Both e2e runs were invoked with `PATH=/tmp/opencode/bin:$PATH` and
+`KIND_EXPERIMENTAL_PROVIDER=podman`; no image or chart registry overrides
+were needed (upstream docker.io and quay.io OCI pulls worked from the host).
+
+Versions observed:
+
+- kind **v0.32.0**; node image **`kindest/node:v1.36.1`** (Kubernetes
+  v1.36.1, containerd 2.3.1, Debian 13 node OS)
+- helm **v4.2.0+g0646808**; kubectl client **v1.36.1**; podman **5.8.1**
+  (rootless, cgroup v2)
+- Envoy Gateway **v1.10.0** (`gateway-helm` chart, GatewayNamespace mode);
+  control-plane image `docker.io/envoyproxy/gateway:v1.10.0`
+- Gateway API **standard channel bundle v1.6.1** (bundled by
+  `gateway-crds-helm` v1.10.0); `listenersets.gateway.networking.k8s.io`
+  CRD present after apply
+- Envoy data plane `docker.io/envoyproxy/envoy:distroless-v1.40.2`
+- cert-manager **v1.21.3** (controller, webhook, cainjector, and
+  startupapicheck images at the same tag)
+- echo backend `docker.io/hashicorp/http-echo:0.2.3` (used by both
+  `e2e-echo` and `e2e-echo-2`)
+- Gateway chart `gateway-v1.1.0` (appVersion 1.0.0)
+
+Scenario durations, from run log timestamps (host-side image caches were
+warm from earlier runs, so preloads were fast):
+
+| Phase | Core run | Extended run |
+|---|---|---|
+| preflight + cluster create | ~29 s | ~30 s |
+| `install` | 19 s | 19 s |
+| `programming` | 11 s | 10 s |
+| `http-routing` | 2 s | 2 s |
+| `upgrade` | — | 18 s |
+| `tls` | — | 42 s |
+
+A supplementary `E2E_ONLY=tls E2E_KEEP=1 _tests/gateway-e2e.sh` run (PASS)
+captured live Gateway/ListenerSet status for the design's §11 product
+observation (Gateway-level `https-443` listener `Programmed=False`, reason
+`Invalid`, while the ListenerSet HTTPS listener serves TLS); that run's
+cluster was deleted afterwards.

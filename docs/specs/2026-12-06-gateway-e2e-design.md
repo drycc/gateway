@@ -1,7 +1,7 @@
 # Gateway Component E2E and Static Render Gate Design
 
 **Date:** 2026-12-06
-**Status:** Not implemented
+**Status:** Implemented
 
 ## 1. Purpose
 
@@ -181,35 +181,49 @@ Python HTTP client because there is no browser flow, cookie jar, or token.
    - Port-forward it and assert `GET /` with `Host: echo.example.test`
      returns the echo response.
    - Assert an unknown `Host` returns 404.
-4. `cross-namespace` (optional in core)
-   - Create a second namespace with an allowed route to the listener set and
-     assert it attaches; this proves `allowedRoutes.namespaces.from: All`.
 
 **Extended profile (main/tag/cron)**
 
+The implemented extended run order is
+`install programming http-routing upgrade tls`: the three core scenarios
+run first, then `upgrade`, then `tls`. `upgrade` runs before `tls` because
+the chart upgrades it performs (cert-manager off) would otherwise re-create
+the chart's ACME Issuer and revert the test-only selfSigned Issuer the `tls`
+scenario substitutes.
+
+4. `upgrade`
+   - Add a second app through `helm upgrade`; assert its HTTPRoute parents
+     are `Accepted`/`ResolvedRefs`, the Gateway stays Programmed, and live
+     traffic reaches both apps.
+   - Remove it; assert its HTTPRoute is deleted (NotFound), the surviving
+     route keeps the Helm release label and programming, the removed
+     hostname 404s, and the Gateway stays Programmed.
+   - Run the add/remove pair twice; assert no ownership or programming
+     regressions across successive upgrades.
 5. `tls`
    - Install cert-manager with Gateway API support enabled.
    - Install the chart with `global.certManagerEnabled=true`.
-   - Replace the chart's ACME `Issuer/drycc-issuer` with a test-only
-     self-signed Issuer, because kind cannot satisfy ACME HTTP01. The
-     Certificate, its `dnsNames`, the ListenerSet `certificateRefs`, and the
-     HTTPS listener remain the chart's own objects.
+   - Delete the chart's ACME `Issuer/drycc-issuer` and create a `selfSigned`
+     Issuer under the same name, for the test cluster only, because kind
+     cannot satisfy ACME HTTP01. The chart's production defaults are
+     unchanged. The Certificate, its `dnsNames`, the ListenerSet
+     `certificateRefs`, and the HTTPS listener remain the chart's own
+     objects.
    - Assert `Certificate/drycc-auto-tls` becomes `Ready`, the
-     `drycc-auto-tls` Secret exists, and the HTTPS listener is Programmed.
+     `drycc-auto-tls` Secret exists, and the ListenerSet HTTPS listener is
+     Programmed with attached routes.
    - Port-forward the Envoy Service and assert `curl -k` with
      `Host: echo.example.test` succeeds over TLS.
-6. `upgrade`
-   - Add a second app through `helm upgrade`; assert its HTTPRoute becomes
-     Programmed and traffic works.
-   - Remove it; assert its HTTPRoute is deleted and the Gateway stays
-     Programmed.
-   - Re-run the same `helm upgrade`; assert no CRD ownership or programming
-     regressions.
-7. `tcp` (optional extended)
-   - Add a TCP app and a TCP echo backend; assert the `TCPRoute` is
-     `Accepted`/`ResolvedRefs` and a TCP connection receives the echo bytes.
-   - UDP remains a separate decision; do not claim UDP coverage without a
-     stable backend.
+
+**Optional scenarios (not implemented)**
+
+- `cross-namespace` (optional in core): a second namespace with an allowed
+  route to the listener set, proving `allowedRoutes.namespaces.from: All`.
+  Not part of the implemented profiles.
+- `tcp` (optional extended): a TCP app and TCP echo backend asserting
+  `TCPRoute` `Accepted`/`ResolvedRefs` and live TCP bytes. Not part of the
+  implemented profiles. UDP remains a separate decision; do not claim UDP
+  coverage without a stable backend.
 
 ### 8.5 Assertion rules
 
@@ -221,6 +235,11 @@ Python HTTP client because there is no browser flow, cookie jar, or token.
   and status reasons.
 - Prefer Envoy Gateway and Gateway API status conditions over controller logs
   for pass/fail.
+- `tls`: the suite deletes the chart's ACME `Issuer/drycc-issuer` and creates
+  a same-name `selfSigned` Issuer for the test cluster only; the chart's
+  production defaults are unchanged. The issuance and HTTPS assertions still
+  target the chart's own Certificate, Secret, ListenerSet listener, and live
+  traffic — only the Issuer is substituted.
 
 ### 8.6 Diagnostics and cleanup
 
@@ -296,6 +315,19 @@ These are my calls, open to correction:
 - **Kubeconform schema drift:** external CRD schemas are versioned with Envoy
   Gateway and Gateway API; treat missing schemas as non-fatal and rely on
   server-side apply in the E2E.
+- **Gateway-level HTTPS listener is Invalid (known product observation,
+  verified live 2026-12-06):** the chart's Gateway-level `https-443` listener
+  has no `certificateRefs`, so Envoy Gateway marks that listener
+  `Programmed=False` with reason `Invalid` ("Listener must have TLS set when
+  protocol is HTTPS."), and the Gateway's `Accepted=True` condition carries
+  reason `ListenersNotValid` ("Listeners not valid: https-443") while the
+  Gateway overall stays `Programmed=True`. The ListenerSet's
+  `https-443-<app>` listener carries the `drycc-auto-tls` certificateRef and
+  is the listener that actually serves TLS (Programmed, routes attached,
+  live HTTPS verified). The e2e asserts this serving path — the ListenerSet
+  listener, the route's HTTPS parent, and real HTTPS traffic — not the
+  Gateway-level listener's condition. Cleaning up the redundant
+  Gateway-level HTTPS listener is a product decision outside this suite.
 
 ## 12. Rollout
 
