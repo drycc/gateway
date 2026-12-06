@@ -1,0 +1,33 @@
+# Gateway E2E: kind cluster, real Kubernetes, real Envoy Gateway data plane.
+# Requires a runner that already provides podman, kind, kubectl, helm, python3,
+# and nested-container support (kind nodes run inside the agent); the harness
+# pins kind and helm versions and fails loudly when a pin is not met. The suite
+# does not provision runners. It uses the shared `type: e2e` agent, separate
+# from the `type: exec` agents that run test-linux and chart.
+labels:
+  type: e2e
+
+steps:
+- name: e2e-smoke
+  image: bash
+  commands:
+  - PROFILE=core _tests/gateway-e2e.sh
+  when:
+    event:
+    - pull_request
+    - push
+    - tag
+    - cron
+
+- name: e2e-extended
+  image: bash
+  commands:
+  - PROFILE=extended _tests/gateway-e2e.sh
+  when:
+    event:
+    - push
+    - tag
+    - cron
+
+depends_on:
+- test-linux

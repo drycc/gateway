@@ -270,3 +270,29 @@ HTTP-forward replacement), the upgrade helpers (`upgrade_chart` values and
 `gateway_accepted_programmed`/`wait_gateway_programmed`, and the
 `assert_http_body`/`assert_http_404` traffic checks), and the orchestrator
 `--list`/unknown-scenario behavior.
+
+## Woodpecker pipelines
+
+`.woodpecker/` holds one file per pipeline, so each can target a different
+agent label:
+
+| Pipeline | Agent label | Steps | Events |
+|---|---|---|---|
+| `test-linux.yml` | `type: exec` | `test` (`_tests/test-render.sh`) | `pull_request`, `push`, `tag`, `cron` |
+| `e2e-linux.yml` | `type: e2e` | `e2e-smoke` (`PROFILE=core`), `e2e-extended` (`PROFILE=extended`) | smoke: `pull_request`, `push`, `tag`, `cron`; extended: `push`, `tag`, `cron` |
+| `chart.yaml` | `type: exec` | `generate-chart` (package and `helm push`) | `push`, `tag` |
+
+The E2E steps run only `_tests/gateway-e2e.sh` with `image: bash` and no
+`environment`: the harness needs no publish or registry credentials, and every
+image it preloads into kind comes from the public upstream registries in its
+documented defaults.
+
+`e2e-linux` declares `depends_on: test-linux`, so the render gate runs first.
+`chart.yaml` declares `depends_on: [test-linux, e2e-linux]`: publication waits
+for **both** the static render gate and the E2E pipelines. A failing render or
+E2E run therefore blocks the chart from being pushed, on `push` and on `tag`.
+
+The `type: e2e` agent must already provide `podman`, `kind`, `kubectl`, `helm`,
+`python3`, and nested-container support (kind nodes run inside the agent). The
+pipelines assume a provisioned runner; they never create or configure one.
+Extended runs need more CPU and memory than the core profile.

@@ -4,6 +4,7 @@ labels:
 
 depends_on:
 - test-linux
+- e2e-linux
 
 steps:
 - name: generate-chart
