@@ -47,10 +47,11 @@ fi
 export CLUSTER KUBECONFIG
 export PATH="$E2E_TMP/bin:$PATH"
 
-# Scenario registry. Core covers the Envoy Gateway install and the Gateway
-# API programming assertions; routing, TLS, and upgrade scenarios land in
-# later tasks. Scenario names map to scenario_<name> functions below.
-CORE_SCENARIOS=(install programming)
+# Scenario registry. Core covers the Envoy Gateway install, the Gateway API
+# programming assertions, and live HTTP routing through Envoy; TLS and
+# upgrade scenarios land in later tasks. Scenario names map to
+# scenario_<name> functions below.
+CORE_SCENARIOS=(install programming http-routing)
 EXTENDED_SCENARIOS=()
 
 scenario_install() {
@@ -77,6 +78,45 @@ scenario_programming() {
   wait_for 300 envoy_dataplane_ready \
     || fail "Envoy data-plane Deployment/Service for drycc-gateway not Ready within 300s"
   log "Envoy data-plane Deployment/Service Ready"
+}
+
+scenario_http_routing() {
+  local expected body code negative_body
+  expected=$(echo_expected_text)
+  port_forward_envoy
+
+  # Positive: the echo hostname must return the exact backend body. If the
+  # forward died (a rollout can kill it), restart and retry once.
+  if ! body=$(curl -fsS --max-time 10 -H 'Host: echo.example.test' \
+    "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" 2> "$E2E_TMP/echo-curl.err"); then
+    warn "echo request failed; restarting port-forward and retrying"
+    restart_port_forward
+    body=$(curl -fsS --max-time 10 -H 'Host: echo.example.test' \
+      "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" 2> "$E2E_TMP/echo-curl.err") \
+      || fail "GET / with Host echo.example.test failed: $(cat "$E2E_TMP/echo-curl.err")"
+  fi
+  # http-echo terminates the text with a newline; command substitution
+  # strips it, so compare the body to the exact -text string.
+  if [ "$body" != "$expected" ]; then
+    fail "echo body mismatch for Host echo.example.test: expected '$expected', got '$body'"
+  fi
+  log "Host echo.example.test returned the echo body '$expected'"
+
+  # Negative: an unknown hostname must be rejected with 404.
+  code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+    -H 'Host: nope.example.test' "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/") || code=000
+  if [ "$code" = "000" ]; then
+    warn "negative request could not connect; restarting port-forward and retrying"
+    restart_port_forward
+    code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 10 \
+      -H 'Host: nope.example.test' "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/") || code=000
+  fi
+  if [ "$code" != "404" ]; then
+    negative_body=$(curl -s --max-time 10 -H 'Host: nope.example.test' \
+      "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" 2> /dev/null || true)
+    fail "unknown Host nope.example.test: expected HTTP 404, got $code (body: $negative_body)"
+  fi
+  log "unknown Host nope.example.test returned 404"
 }
 
 selected_scenarios() {

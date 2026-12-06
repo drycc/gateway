@@ -25,6 +25,11 @@
 #     server-side, honors EG_CHARTS_URL, and fails loudly (reporting the
 #     CRDs present) when the ListenerSet CRD is missing;
 #     install_envoy_gateway uses GatewayNamespace mode with crds disabled.
+#   - envoy_service discovers the data-plane Service by the owning-gateway
+#     label, fails loudly on zero or multiple matches (naming them);
+#     port_forward_envoy forwards 18080:80 in the background and waits for
+#     / to respond; restart_port_forward replaces a dead forward;
+#     echo_expected_text reads the -text body from _tests/echo.yaml.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation; the sourced library (cleanup/setup_kind) reads
@@ -723,6 +728,200 @@ check "install_chart preloads the Envoy data-plane image and installs the chart"
 check "install_echo_backend pulls when absent, preloads, applies, waits rollout" \
   install_echo_backend_preloads_pulls_when_absent
 
+# ---------------------------------------------------------- routing helpers
+
+# make_routing_sandbox <dir>: a restricted PATH directory with a fake
+# kubectl and curl that model a real port-forward without a cluster.
+#
+# kubectl `get service` prints FAKE_ENVOY_SERVICE_NAMES. kubectl
+# `port-forward` stays alive as a background sleep, appends to
+# pf-started.log, installs a SIGTERM trap (append to pf-killed.log, drop the
+# ready marker), and only THEN writes pf-ready. The fake curl succeeds only
+# while pf-ready exists, so port_forward_envoy's readiness wait cannot
+# return before the forward is actually up — mirroring real curl, which only
+# answers once kubectl is listening. Without that gate the parent could
+# restart/kill the forward before it finished starting (a startup race).
+# Start/kill counters let tests prove a forward was replaced without probing
+# a reaped PID (PID reuse on a busy host would make `kill -0` unreliable).
+make_routing_sandbox() {
+  local dir=$1
+  mkdir -p "$dir"
+  : > "$dir/kubectl.log"; : > "$dir/curl.log"
+  : > "$dir/pf-started.log"; : > "$dir/pf-killed.log"; rm -f "$dir/pf-ready"
+  local tool
+  for tool in bash cat env grep mkdir rm sed sleep tr wc; do
+    ln -sf "$(command -v "$tool")" "$dir/$tool"
+  done
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "service" ]; then
+  printf '%s' "\${FAKE_ENVOY_SERVICE_NAMES:-}"
+  exit 0
+fi
+case "\$*" in
+  *port-forward*)
+    printf '%s\n' "\$\$" >> "$dir/pf-started.log"
+    sleep 30 &
+    s=\$!
+    trap 'kill "\$s" 2>/dev/null; printf "%s\n" "\$\$" >> "$dir/pf-killed.log"; rm -f "$dir/pf-ready"; exit 143' TERM
+    printf 'ready\n' > "$dir/pf-ready"
+    wait "\$s"
+    ;;
+esac
+exit 0
+EOF
+  cat > "$dir/curl" << EOF
+#!/usr/bin/env bash
+printf 'curl %s\n' "\$*" >> "$dir/curl.log"
+if [ -n "\${FAKE_CURL_EXIT:-}" ]; then exit "\$FAKE_CURL_EXIT"; fi
+[ -s "$dir/pf-ready" ] && exit 0
+exit 7
+EOF
+  chmod +x "$dir/kubectl" "$dir/curl"
+}
+
+envoy_service_single_match_ok() {
+  local dir="$TEST_TMP/routing-svc-single" out
+  make_routing_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
+    E2E_NAMESPACE=drycc-gateway
+    envoy_service 2> /dev/null
+  )
+  [ "$out" = "envoy-drycc-gateway-abc" ]
+}
+
+envoy_service_no_match_fails() {
+  local dir="$TEST_TMP/routing-svc-none" out status
+  make_routing_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES=""
+    CLUSTER=drycc-gateway-e2e-test
+    E2E_NAMESPACE=drycc-gateway
+    envoy_service 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'no Envoy data-plane Service'
+}
+
+envoy_service_multiple_matches_fail_with_names() {
+  local dir="$TEST_TMP/routing-svc-multi" out status
+  make_routing_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES=$'svc-a\nsvc-b'
+    CLUSTER=drycc-gateway-e2e-test
+    E2E_NAMESPACE=drycc-gateway
+    envoy_service 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'multiple' || return 1
+  printf '%s' "$out" | grep -q 'svc-a' || return 1
+  printf '%s' "$out" | grep -q 'svc-b'
+}
+
+port_forward_envoy_starts_background_and_waits() {
+  local dir="$TEST_TMP/routing-pf-start"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
+    CLUSTER=drycc-gateway-e2e-test
+    E2E_NAMESPACE=drycc-gateway
+    port_forward_envoy || exit 1
+    [ -n "${PORT_FORWARD_PID:-}" ] || exit 1
+    kill -0 "$PORT_FORWARD_PID" 2> /dev/null || exit 1
+    kill "$PORT_FORWARD_PID" 2> /dev/null
+    wait "$PORT_FORWARD_PID" 2> /dev/null
+    exit 0
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'port-forward service/envoy-drycc-gateway-abc 18080:80' "$dir/kubectl.log" || return 1
+  # It waited for / to respond through the forward before returning.
+  grep -q '^curl ' "$dir/curl.log"
+}
+
+restart_port_forward_replaces_dead_forward() {
+  local dir="$TEST_TMP/routing-pf-restart"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
+    CLUSTER=drycc-gateway-e2e-test
+    E2E_NAMESPACE=drycc-gateway
+    port_forward_envoy || exit 1
+    restart_port_forward || exit 1
+    # Right after the restart (before this test kills the replacement), the
+    # original forward must already have been terminated.
+    wc -l < "$dir/pf-killed.log" > "$dir/killed-after-restart"
+    # The replacement forward is alive.
+    kill -0 "$PORT_FORWARD_PID" 2> /dev/null || exit 1
+    kill "$PORT_FORWARD_PID" 2> /dev/null
+    wait "$PORT_FORWARD_PID" 2> /dev/null
+    exit 0
+  ) > /dev/null 2>&1 || return 1
+  # Two forwards started, and the restart terminated the first. Counters are
+  # used instead of `kill -0 "$old"`: a reaped PID can be reused by another
+  # process on a busy host, which would flake a liveness probe.
+  [ "$(wc -l < "$dir/pf-started.log")" -eq 2 ] || return 1
+  [ "$(cat "$dir/killed-after-restart")" -ge 1 ]
+}
+
+envoy_http_responding_true_on_any_response() {
+  local dir="$TEST_TMP/routing-respond-true"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_EXIT=0
+    envoy_http_responding
+  )
+}
+
+envoy_http_responding_false_on_connection_failure() {
+  local dir="$TEST_TMP/routing-respond-false"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_EXIT=7
+    ! envoy_http_responding
+  )
+}
+
+echo_expected_text_reads_dash_text_from_yaml() {
+  local dir="$TEST_TMP/routing-echo-text"
+  mkdir -p "$dir/_tests"
+  cat > "$dir/_tests/echo.yaml" << 'YAML'
+        args:
+        - -text=hello-e2e-body
+        - -listen=:8080
+YAML
+  (
+    REPO_ROOT="$dir"
+    [ "$(echo_expected_text)" = "hello-e2e-body" ]
+  )
+}
+
+check "envoy_service returns the single owning-gateway Service name" \
+  envoy_service_single_match_ok
+check "envoy_service fails loudly when no Service matches" \
+  envoy_service_no_match_fails
+check "envoy_service fails naming every Service when multiple match" \
+  envoy_service_multiple_matches_fail_with_names
+check "port_forward_envoy forwards 18080:80 in background and waits for /" \
+  port_forward_envoy_starts_background_and_waits
+check "restart_port_forward kills the old forward and starts a new one" \
+  restart_port_forward_replaces_dead_forward
+check "envoy_http_responding is true when the forward answers" \
+  envoy_http_responding_true_on_any_response
+check "envoy_http_responding is false on a connection failure" \
+  envoy_http_responding_false_on_connection_failure
+check "echo_expected_text reads the -text body from _tests/echo.yaml" \
+  echo_expected_text_reads_dash_text_from_yaml
+
 # ------------------------------------------------------------- orchestrator
 
 # The orchestrator must list the registered core scenarios, and must
@@ -733,7 +932,7 @@ orchestrator_list_ok() {
   out=$(E2E_KEEP=1 bash "$SCRIPT_DIR/gateway-e2e.sh" --list 2> /dev/null)
   status=$?
   [ "$status" -eq 0 ] || return 1
-  [ "$out" = $'install\nprogramming' ]
+  [ "$out" = $'install\nprogramming\nhttp-routing' ]
 }
 
 orchestrator_extended_list_ok() {
@@ -742,7 +941,7 @@ orchestrator_extended_list_ok() {
     2> /dev/null)
   status=$?
   [ "$status" -eq 0 ] || return 1
-  [ "$out" = $'install\nprogramming' ]
+  [ "$out" = $'install\nprogramming\nhttp-routing' ]
 }
 
 orchestrator_unknown_scenario_fails() {

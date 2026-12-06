@@ -279,6 +279,76 @@ sys.exit(1)
 '
 }
 
+# --------------------------------------------------------- routing helpers
+
+# Local port the Envoy data-plane Service port 80 is forwarded to. The
+# http-routing scenario reaches the ClusterIP Service through this forward
+# (no MetalLB in kind).
+PORT_FORWARD_LOCAL_PORT=${PORT_FORWARD_LOCAL_PORT:-18080}
+
+# envoy_service: print the data-plane Service name discovered by the
+# owning-gateway label in the Gateway namespace, never a guessed name. Fail
+# loudly when zero or multiple Services match, naming what was found.
+envoy_service() {
+  local selector='gateway.envoyproxy.io/owning-gateway-name=drycc-gateway'
+  local names
+  names=$(kubectl -n "$E2E_NAMESPACE" get service -l "$selector" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2> /dev/null) || names=
+  case "$names" in
+    '')
+      fail "no Envoy data-plane Service matches $selector in namespace $E2E_NAMESPACE"
+      ;;
+    *$'\n'*)
+      fail "multiple Envoy data-plane Services match $selector in namespace $E2E_NAMESPACE: $(printf '%s' "$names" | tr '\n' ' ')"
+      ;;
+  esac
+  printf '%s\n' "$names"
+}
+
+# echo_expected_text: the exact body the echo backend serves, read from the
+# -text argument in _tests/echo.yaml so the assertion can never drift from
+# what the backend was actually started with.
+echo_expected_text() {
+  local text
+  text=$(sed -n 's/^[[:space:]]*- -text=//p' "$REPO_ROOT/_tests/echo.yaml")
+  [ -n "$text" ] || fail "no -text argument found in $REPO_ROOT/_tests/echo.yaml"
+  printf '%s\n' "$text"
+}
+
+# envoy_http_responding: one bounded poll step, true when the forwarded port
+# answers any HTTP response (even 404). curl without -f succeeds on any
+# response code; a dead forward fails to connect (non-zero).
+envoy_http_responding() {
+  curl -s -o /dev/null --max-time 2 "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/"
+}
+
+# port_forward_envoy: forward local PORT_FORWARD_LOCAL_PORT to the
+# data-plane Service port 80 in the background, record the PID for cleanup,
+# and wait until / responds. Restartable via restart_port_forward.
+port_forward_envoy() {
+  require_cmd curl
+  local svc
+  svc=$(envoy_service)
+  log "port-forward service/$svc $PORT_FORWARD_LOCAL_PORT:80 in $E2E_NAMESPACE"
+  kubectl -n "$E2E_NAMESPACE" port-forward "service/$svc" \
+    "$PORT_FORWARD_LOCAL_PORT:80" > "$E2E_TMP/port-forward.log" 2>&1 &
+  PORT_FORWARD_PID=$!
+  wait_for 60 envoy_http_responding \
+    || fail "port-forward to service/$svc did not answer on 127.0.0.1:$PORT_FORWARD_LOCAL_PORT within 60s"
+}
+
+# restart_port_forward: kill and reap a (possibly already dead) forward, then
+# start a fresh one and wait for / to respond. A rollout can kill the
+# forward; callers restart before re-asserting.
+restart_port_forward() {
+  if [ -n "${PORT_FORWARD_PID:-}" ]; then
+    kill "$PORT_FORWARD_PID" 2> /dev/null || true
+    wait "$PORT_FORWARD_PID" 2> /dev/null || true
+    PORT_FORWARD_PID=
+  fi
+  port_forward_envoy
+}
+
 # Container runtime kind talks to; mirrors setup_kind's provider choice.
 container_runtime() {
   if [ -n "${KIND_EXPERIMENTAL_PROVIDER:-}" ]; then

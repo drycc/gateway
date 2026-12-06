@@ -41,8 +41,8 @@ shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `e2e_cluster_name`, `setup_kind`, `cleanup`, `dump_diagnostics`, the
 Envoy Gateway install helpers, and the Gateway API status check steps),
 mirroring the Passport/Controller harness conventions. The core profile
-runs `install` then `programming`; routing, TLS, and upgrade scenarios land
-in later tasks.
+runs `install`, `programming`, then `http-routing`; TLS and upgrade
+scenarios land in later tasks.
 
 The `install` scenario matches Workflow `install_gateway`:
 
@@ -81,6 +81,23 @@ Accepted and Programmed; `ListenerSet/drycc-listenerset` Accepted with the
 `http-80-e2e-echo` listener; `HTTPRoute/e2e-echo` parents all Accepted and
 ResolvedRefs; and the Envoy data-plane Deployment/Service (discovered by
 the `gateway.envoyproxy.io/owning-gateway-name=drycc-gateway` label) Ready.
+
+The `http-routing` scenario sends real HTTP through the Envoy data plane.
+`envoy_service` discovers the data-plane Service by the
+`gateway.envoyproxy.io/owning-gateway-name=drycc-gateway` label in
+`drycc-gateway` (it fails loudly, naming them, if zero or multiple Services
+match). `port_forward_envoy` forwards `18080:80` to that ClusterIP Service
+in the background (no MetalLB in kind), records the PID for `cleanup`, and
+waits until `/` responds. The forward is restartable: a rollout can kill it,
+so `restart_port_forward` kills/reaps the old PID and starts a fresh forward
+before the assertions retry. The positive request
+`curl -fsS -H 'Host: echo.example.test' http://127.0.0.1:18080/` must return
+the exact body the echo backend was started with — read from the `-text`
+argument in `_tests/echo.yaml` (`echo_expected_text`), not a hardcoded copy
+and not merely HTTP 200. The negative request with an unknown Host
+(`nope.example.test`) must return `404`
+(`curl -s -o /dev/null -w '%{http_code}'`); any other code fails with the
+code and response body.
 
 ### Prerequisites
 
@@ -151,5 +168,8 @@ is pulled. Covers missing-tool failure, cluster naming, cleanup surgery
 (including the inherited-KUBECONFIG case), the podman provider/cgroup
 preflight, the install helpers (standard-channel render, server-side
 apply, the ListenerSet assertion and its loud failure, `EG_CHARTS_URL`,
-GatewayNamespace mode, image preloads), and the orchestrator
-`--list`/unknown-scenario behavior.
+GatewayNamespace mode, image preloads), the routing helpers
+(`envoy_service` label discovery and its zero/multiple-match failures,
+`port_forward_envoy` background forward and readiness wait,
+`restart_port_forward` PID replacement, `echo_expected_text` reading the
+`-text` body), and the orchestrator `--list`/unknown-scenario behavior.
