@@ -30,6 +30,12 @@
 #     port_forward_envoy forwards 18080:80 in the background and waits for
 #     / to respond; restart_port_forward replaces a dead forward;
 #     echo_expected_text reads the -text body from _tests/echo.yaml.
+#   - the tls helpers: install_cert_manager preloads its images and installs
+#     with Gateway API support (honoring CM_CHARTS_URL); install_chart_tls
+#     uses values-tls.yaml; use_test_issuer swaps the ACME Issuer for a
+#     selfSigned one; the Certificate/Secret/ListenerSet/HTTPRoute TLS status
+#     steps; port_forward_envoy_tls forwards 18443:443 and replaces the HTTP
+#     forward.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation; the sourced library (cleanup/setup_kind) reads
@@ -922,6 +928,249 @@ check "envoy_http_responding is false on a connection failure" \
 check "echo_expected_text reads the -text body from _tests/echo.yaml" \
   echo_expected_text_reads_dash_text_from_yaml
 
+# ---------------------------------------------------------------- tls helpers
+
+# install_cert_manager preloads the controller/webhook/cainjector images plus
+# the startupapicheck Job image, then installs the chart with Gateway API
+# support and CRDs enabled.
+install_cert_manager_preloads_and_installs() {
+  local dir="$TEST_TMP/install-cm"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    install_cert_manager
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^helm upgrade --install cert-manager oci://quay.io/jetstack/charts/cert-manager --version v1.21.3 -n cert-manager --create-namespace --set crds.enabled=true --set config.gatewayAPI.enabled=true --wait --timeout 300s$' "$dir/helm.log" || return 1
+  local img
+  for img in cert-manager-controller cert-manager-webhook cert-manager-cainjector cert-manager-startupapicheck; do
+    grep -q "^kind load image-archive $E2E_TMP/quay.io_jetstack_${img}_v1.21.3.tar --name drycc-gateway-e2e-test$" "$dir/kind.log" || return 1
+  done
+}
+
+install_cert_manager_honors_cm_charts_url() {
+  local dir="$TEST_TMP/install-cm-mirror"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export CM_CHARTS_URL=oci://registry.example.test/charts
+    CLUSTER=drycc-gateway-e2e-test
+    install_cert_manager
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^helm upgrade --install cert-manager oci://registry.example.test/charts/cert-manager ' "$dir/helm.log"
+}
+
+install_chart_tls_installs_tls_values() {
+  local dir="$TEST_TMP/install-chart-tls"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    install_chart_tls
+  ) > /dev/null 2>&1 || return 1
+  grep -q "^helm upgrade --install gateway $TEST_TMP/fake-repo/charts/gateway -n drycc-gateway --create-namespace -f $TEST_TMP/fake-repo/_tests/values-tls.yaml$" "$dir/helm.log" || return 1
+  grep -q "^kind load image-archive $E2E_TMP/docker.io_envoyproxy_envoy_distroless-v1.40.2.tar --name drycc-gateway-e2e-test$" "$dir/kind.log"
+}
+
+# use_test_issuer deletes the chart's ACME Issuer (and any ACME
+# CertificateRequest/Order it started) and recreates a selfSigned Issuer under
+# the same name. It must never leave an acme: block behind.
+use_test_issuer_replaces_acme_with_selfsigned() {
+  local dir="$TEST_TMP/use-test-issuer"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    E2E_NAMESPACE=drycc-gateway
+    use_test_issuer
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^kubectl -n drycc-gateway delete issuer drycc-issuer --ignore-not-found$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl -n drycc-gateway delete certificaterequest,order -l cert-manager.io/certificate-name=drycc-auto-tls --ignore-not-found$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl apply -f -$' "$dir/kubectl.log" || return 1
+  grep -q 'selfSigned: {}' "$dir/apply-stdin.yaml" || return 1
+  grep -q 'name: drycc-issuer' "$dir/apply-stdin.yaml" || return 1
+  grep -q 'namespace: drycc-gateway' "$dir/apply-stdin.yaml" || return 1
+  grep -q 'kind: Issuer' "$dir/apply-stdin.yaml" || return 1
+  ! grep -q 'acme:' "$dir/apply-stdin.yaml"
+}
+
+# make_tls_status_sandbox <dir>: a fake kubectl that answers the TLS status
+# check steps from FAKE_* variables, plus python3 for the jsonpath-over-json
+# helpers. No cluster is contacted.
+make_tls_status_sandbox() {
+  local dir=$1
+  mkdir -p "$dir"
+  : > "$dir/kubectl.log"
+  local tool
+  for tool in bash cat env grep mkdir python3 rm sleep; do
+    ln -sf "$(command -v "$tool")" "$dir/$tool"
+  done
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+if [ "\$1" = "-n" ] && [ "\$3" = "get" ]; then
+  case "\$4" in
+    certificate) printf '%s' "\${FAKE_CERT_READY:-True}" ;;
+    secret)
+      case "\$7" in
+        *crt*) printf '%s' "\${FAKE_TLS_CRT-Y3J0}" ;;
+        *key*) printf '%s' "\${FAKE_TLS_KEY-a2V5}" ;;
+      esac
+      ;;
+    listenerset) printf '%s' "\${FAKE_LISTENERSET_JSON:-}" ;;
+    httproute) printf '%s' "\${FAKE_HTTPROUTE_JSON:-}" ;;
+  esac
+fi
+exit 0
+EOF
+  chmod +x "$dir/kubectl"
+}
+
+certificate_ready_true_and_false() {
+  local dir="$TEST_TMP/tls-cert-ready"
+  make_tls_status_sandbox "$dir"
+  (
+    export PATH="$dir"
+    E2E_NAMESPACE=drycc-gateway
+    export FAKE_CERT_READY=True
+    certificate_ready || exit 1
+    export FAKE_CERT_READY=False
+    ! certificate_ready
+  )
+}
+
+tls_secret_present_requires_crt_and_key() {
+  local dir="$TEST_TMP/tls-secret"
+  make_tls_status_sandbox "$dir"
+  (
+    export PATH="$dir"
+    E2E_NAMESPACE=drycc-gateway
+    export FAKE_TLS_CRT=Y3J0 FAKE_TLS_KEY=a2V5
+    tls_secret_present || exit 1
+    export FAKE_TLS_CRT=""
+    ! tls_secret_present || exit 1
+    export FAKE_TLS_CRT=Y3J0 FAKE_TLS_KEY=""
+    ! tls_secret_present
+  )
+}
+
+listenerset_https_listener_programmed_true_and_false() {
+  local dir="$TEST_TMP/tls-ls-programmed"
+  make_tls_status_sandbox "$dir"
+  (
+    export PATH="$dir"
+    E2E_NAMESPACE=drycc-gateway
+    export FAKE_LISTENERSET_JSON='{"status":{"conditions":[{"type":"Accepted","status":"True"}],"listeners":[{"name":"https-443-e2e-echo","attachedRoutes":1,"conditions":[{"type":"Programmed","status":"True"}]}]}}'
+    listenerset_https_listener_programmed || exit 1
+    # Not programmed.
+    export FAKE_LISTENERSET_JSON='{"status":{"conditions":[{"type":"Accepted","status":"True"}],"listeners":[{"name":"https-443-e2e-echo","attachedRoutes":1,"conditions":[{"type":"Programmed","status":"False"}]}]}}'
+    ! listenerset_https_listener_programmed || exit 1
+    # No attached route.
+    export FAKE_LISTENERSET_JSON='{"status":{"conditions":[{"type":"Accepted","status":"True"}],"listeners":[{"name":"https-443-e2e-echo","attachedRoutes":0,"conditions":[{"type":"Programmed","status":"True"}]}]}}'
+    ! listenerset_https_listener_programmed || exit 1
+    # ListenerSet not Accepted.
+    export FAKE_LISTENERSET_JSON='{"status":{"conditions":[{"type":"Accepted","status":"False"}],"listeners":[{"name":"https-443-e2e-echo","attachedRoutes":1,"conditions":[{"type":"Programmed","status":"True"}]}]}}'
+    ! listenerset_https_listener_programmed
+  )
+}
+
+httproute_https_parent_ready_true_and_false() {
+  local dir="$TEST_TMP/tls-route-parent"
+  make_tls_status_sandbox "$dir"
+  (
+    export PATH="$dir"
+    E2E_NAMESPACE=drycc-gateway
+    export FAKE_HTTPROUTE_JSON='{"status":{"parents":[{"parentRef":{"sectionName":"https-443-e2e-echo"},"conditions":[{"type":"Accepted","status":"True"},{"type":"ResolvedRefs","status":"True"}]}]}}'
+    httproute_https_parent_ready || exit 1
+    # Only the http parent is present.
+    export FAKE_HTTPROUTE_JSON='{"status":{"parents":[{"parentRef":{"sectionName":"http-80-e2e-echo"},"conditions":[{"type":"Accepted","status":"True"},{"type":"ResolvedRefs","status":"True"}]}]}}'
+    ! httproute_https_parent_ready || exit 1
+    # https parent not Accepted.
+    export FAKE_HTTPROUTE_JSON='{"status":{"parents":[{"parentRef":{"sectionName":"https-443-e2e-echo"},"conditions":[{"type":"Accepted","status":"False"},{"type":"ResolvedRefs","status":"True"}]}]}}'
+    ! httproute_https_parent_ready
+  )
+}
+
+port_forward_envoy_tls_starts_background_and_waits() {
+  local dir="$TEST_TMP/routing-pf-tls"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
+    CLUSTER=drycc-gateway-e2e-test
+    E2E_NAMESPACE=drycc-gateway
+    port_forward_envoy_tls || exit 1
+    [ -n "${PORT_FORWARD_PID:-}" ] || exit 1
+    kill -0 "$PORT_FORWARD_PID" 2> /dev/null || exit 1
+    kill "$PORT_FORWARD_PID" 2> /dev/null
+    wait "$PORT_FORWARD_PID" 2> /dev/null
+    exit 0
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'port-forward service/envoy-drycc-gateway-abc 18443:443' "$dir/kubectl.log" || return 1
+  grep -q '^curl ' "$dir/curl.log"
+}
+
+port_forward_envoy_tls_replaces_http_forward() {
+  local dir="$TEST_TMP/routing-pf-tls-replace"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
+    CLUSTER=drycc-gateway-e2e-test
+    E2E_NAMESPACE=drycc-gateway
+    port_forward_envoy || exit 1
+    port_forward_envoy_tls || exit 1
+    wc -l < "$dir/pf-killed.log" > "$dir/killed-after-tls"
+    kill -0 "$PORT_FORWARD_PID" 2> /dev/null || exit 1
+    kill "$PORT_FORWARD_PID" 2> /dev/null
+    wait "$PORT_FORWARD_PID" 2> /dev/null
+    exit 0
+  ) > /dev/null 2>&1 || return 1
+  [ "$(wc -l < "$dir/pf-started.log")" -eq 2 ] || return 1
+  [ "$(cat "$dir/killed-after-tls")" -ge 1 ]
+}
+
+check "install_cert_manager preloads its images and installs with Gateway API support" \
+  install_cert_manager_preloads_and_installs
+check "install_cert_manager honors CM_CHARTS_URL" \
+  install_cert_manager_honors_cm_charts_url
+check "install_chart_tls installs the chart with values-tls.yaml" \
+  install_chart_tls_installs_tls_values
+check "use_test_issuer replaces the ACME Issuer with a selfSigned one" \
+  use_test_issuer_replaces_acme_with_selfsigned
+check "certificate_ready reflects the Ready condition" \
+  certificate_ready_true_and_false
+check "tls_secret_present requires both tls.crt and tls.key" \
+  tls_secret_present_requires_crt_and_key
+check "listenerset_https_listener_programmed requires Programmed and attached routes" \
+  listenerset_https_listener_programmed_true_and_false
+check "httproute_https_parent_ready requires the https parent Accepted/ResolvedRefs" \
+  httproute_https_parent_ready_true_and_false
+check "port_forward_envoy_tls forwards 18443:443 in background and waits" \
+  port_forward_envoy_tls_starts_background_and_waits
+check "port_forward_envoy_tls replaces an earlier HTTP forward" \
+  port_forward_envoy_tls_replaces_http_forward
+
+# The TLS readiness probe must send SNI echo.example.test: Envoy's HTTPS
+# filter chain is hostname-specific, so a bare https://127.0.0.1/ probe (no
+# SNI) matches no filter chain and never answers. Lock the --resolve/SNI in.
+envoy_https_responding_sends_sni() {
+  local dir="$TEST_TMP/routing-https-sni"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_CURL_EXIT=0
+    PORT_FORWARD_TLS_LOCAL_PORT=18443
+    envoy_https_responding
+  ) || return 1
+  grep -q -- '--resolve echo.example.test:18443:127.0.0.1' "$dir/curl.log" || return 1
+  grep -q 'https://echo.example.test:18443/' "$dir/curl.log"
+}
+
+check "envoy_https_responding probes with SNI echo.example.test (--resolve)" \
+  envoy_https_responding_sends_sni
+
 # ------------------------------------------------------------- orchestrator
 
 # The orchestrator must list the registered core scenarios, and must
@@ -941,7 +1190,7 @@ orchestrator_extended_list_ok() {
     2> /dev/null)
   status=$?
   [ "$status" -eq 0 ] || return 1
-  [ "$out" = $'install\nprogramming\nhttp-routing' ]
+  [ "$out" = $'install\nprogramming\nhttp-routing\ntls' ]
 }
 
 orchestrator_unknown_scenario_fails() {

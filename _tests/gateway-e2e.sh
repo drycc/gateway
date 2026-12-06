@@ -19,6 +19,10 @@
 #   EG_CONTROLLER_IMAGE    EG control-plane image preloaded into kind
 #   EG_ENVOY_IMAGE         Envoy data-plane image preloaded into kind
 #                          (see _tests/README.md for defaults)
+#   CERT_MANAGER_VERSION   pinned cert-manager release (default: v1.21.3)
+#   CM_CHARTS_URL          OCI registry for the cert-manager chart
+#                          (default: oci://quay.io/jetstack/charts)
+#   PORT_FORWARD_TLS_LOCAL_PORT  local port for the HTTPS forward (default 18443)
 #
 # Scenario names use hyphens everywhere the user sees them; they map to
 # scenario_<underscored> shell functions below.
@@ -48,11 +52,12 @@ export CLUSTER KUBECONFIG
 export PATH="$E2E_TMP/bin:$PATH"
 
 # Scenario registry. Core covers the Envoy Gateway install, the Gateway API
-# programming assertions, and live HTTP routing through Envoy; TLS and
-# upgrade scenarios land in later tasks. Scenario names map to
-# scenario_<name> functions below.
+# programming assertions, and live HTTP routing through Envoy. Extended adds
+# the tls scenario (cert-manager issuance + HTTPS routing); the upgrade
+# scenario lands in a later task. Scenario names map to scenario_<name>
+# functions below.
 CORE_SCENARIOS=(install programming http-routing)
-EXTENDED_SCENARIOS=()
+EXTENDED_SCENARIOS=(tls)
 
 scenario_install() {
   install_gateway_crds
@@ -117,6 +122,61 @@ scenario_http_routing() {
     fail "unknown Host nope.example.test: expected HTTP 404, got $code (body: $negative_body)"
   fi
   log "unknown Host nope.example.test returned 404"
+}
+
+# scenario_tls: cert-manager issuance and live HTTPS routing. It is
+# self-contained: the base install helpers are idempotent, so E2E_ONLY=tls
+# works on a fresh cluster as well as after the core scenarios. Order matters:
+# cert-manager's Gateway API support needs the Gateway API CRDs, and the
+# chart's Certificate/Issuer need cert-manager's CRDs.
+scenario_tls() {
+  install_gateway_crds
+  install_envoy_gateway
+  install_gateway_class
+  install_cert_manager
+  install_chart_tls
+  install_echo_backend
+  # TEST-ONLY: kind cannot satisfy ACME HTTP01, so swap the chart's ACME
+  # Issuer for a selfSigned one under the same name. Production keeps ACME.
+  use_test_issuer
+
+  wait_for 300 certificate_ready \
+    || fail "Certificate/drycc-auto-tls did not reach Ready=True within 300s"
+  log "Certificate/drycc-auto-tls Ready=True"
+  wait_for 60 tls_secret_present \
+    || fail "Secret/drycc-auto-tls with tls.crt and tls.key not present within 60s"
+  log "Secret/drycc-auto-tls present with tls.crt and tls.key"
+  wait_for 300 gateway_accepted_programmed \
+    || fail "Gateway/drycc-gateway not Accepted=True and Programmed=True after TLS install within 300s"
+  wait_for 300 listenerset_https_listener_programmed \
+    || fail "ListenerSet listener https-443-e2e-echo not Programmed with attached routes within 300s"
+  log "ListenerSet/drycc-listenerset https-443-e2e-echo Programmed with attached routes"
+  wait_for 300 httproute_https_parent_ready \
+    || fail "HTTPRoute/e2e-echo https-443-e2e-echo parent not Accepted=True and ResolvedRefs=True within 300s"
+  log "HTTPRoute/e2e-echo https parent Accepted=True ResolvedRefs=True"
+  wait_for 300 envoy_dataplane_ready \
+    || fail "Envoy data-plane Deployment/Service not Ready after TLS install within 300s"
+
+  local expected body
+  expected=$(echo_expected_text)
+  port_forward_envoy_tls
+  # Positive: the echo hostname over HTTPS must return the exact backend body.
+  # -k accepts the test-only selfSigned certificate; --resolve pins the
+  # hostname to the forwarded port. If the forward died, restart and retry once.
+  if ! body=$(curl -fsSk --max-time 10 \
+    --resolve "echo.example.test:$PORT_FORWARD_TLS_LOCAL_PORT:127.0.0.1" \
+    "https://echo.example.test:$PORT_FORWARD_TLS_LOCAL_PORT/" 2> "$E2E_TMP/echo-tls-curl.err"); then
+    warn "HTTPS echo request failed; restarting TLS port-forward and retrying"
+    port_forward_envoy_tls
+    body=$(curl -fsSk --max-time 10 \
+      --resolve "echo.example.test:$PORT_FORWARD_TLS_LOCAL_PORT:127.0.0.1" \
+      "https://echo.example.test:$PORT_FORWARD_TLS_LOCAL_PORT/" 2> "$E2E_TMP/echo-tls-curl.err") \
+      || fail "HTTPS GET / for echo.example.test failed: $(cat "$E2E_TMP/echo-tls-curl.err")"
+  fi
+  if [ "$body" != "$expected" ]; then
+    fail "HTTPS echo body mismatch for echo.example.test: expected '$expected', got '$body'"
+  fi
+  log "HTTPS echo.example.test returned the echo body '$expected'"
 }
 
 selected_scenarios() {

@@ -1,0 +1,21 @@
+# Live E2E values for charts/gateway with cert-manager enabled: the same
+# single HTTP echo app as values.yaml, plus the chart's TLS wiring
+# (https-443 listeners, Certificate/drycc-auto-tls, Issuer/drycc-issuer).
+#
+# The tls scenario replaces the chart's ACME Issuer with a test-only
+# selfSigned Issuer after install, because a kind cluster has no public
+# ingress and can never satisfy ACME HTTP01. The chart's production defaults
+# are unchanged; the substitution lives only in the harness.
+gatewayClass: eg
+
+global:
+  platformDomain: example.test
+  certManagerEnabled: true
+
+apps:
+- name: e2e-echo
+  hostname: echo.example.test
+  protocol: HTTP
+  services:
+  - name: e2e-echo
+    port: 8080

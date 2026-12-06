@@ -80,6 +80,21 @@ ECHO_IMAGE=${ECHO_IMAGE:-docker.io/hashicorp/http-echo:0.2.3}
 EG_CONTROLLER_IMAGE=${EG_CONTROLLER_IMAGE:-docker.io/envoyproxy/gateway:$ENVOY_GATEWAY_VERSION}
 EG_ENVOY_IMAGE=${EG_ENVOY_IMAGE:-docker.io/envoyproxy/envoy:distroless-v1.40.2}
 
+# cert-manager release pinned for the tls scenario. v1.21+ is required:
+# ControllerConfiguration.gatewayAPI (config.gatewayAPI.enabled) only exists
+# from v1.21.0; older releases spell the toggle enableGatewayAPI. CM_CHARTS_URL
+# makes the OCI chart registry configurable like EG_CHARTS_URL.
+CERT_MANAGER_VERSION=${CERT_MANAGER_VERSION:-v1.21.3}
+CM_CHARTS_URL=${CM_CHARTS_URL:-oci://quay.io/jetstack/charts}
+
+# cert-manager images preloaded into kind for the same egress reason as the EG
+# images: the controller, webhook, and cainjector Deployments plus the
+# startupapicheck Job the chart runs by default (helm --wait waits for it).
+CM_CONTROLLER_IMAGE=${CM_CONTROLLER_IMAGE:-quay.io/jetstack/cert-manager-controller:$CERT_MANAGER_VERSION}
+CM_WEBHOOK_IMAGE=${CM_WEBHOOK_IMAGE:-quay.io/jetstack/cert-manager-webhook:$CERT_MANAGER_VERSION}
+CM_CAINJECTOR_IMAGE=${CM_CAINJECTOR_IMAGE:-quay.io/jetstack/cert-manager-cainjector:$CERT_MANAGER_VERSION}
+CM_STARTUPAPICHECK_IMAGE=${CM_STARTUPAPICHECK_IMAGE:-quay.io/jetstack/cert-manager-startupapicheck:$CERT_MANAGER_VERSION}
+
 # ------------------------------------------------------- install helpers
 
 # kind_load_retry <archive>: kind load image-archive with bounded retries
@@ -208,6 +223,60 @@ install_echo_backend() {
   kubectl -n "$E2E_NAMESPACE" rollout status deployment/e2e-echo --timeout=300s
 }
 
+# install_cert_manager installs cert-manager with Gateway API support. The
+# controller watches Gateway resources when gatewayAPI.enabled=true, so the
+# Gateway API CRDs must already exist (install_gateway_crds runs first). Its
+# CRDs must exist before the chart's Certificate/Issuer are created, so this
+# runs before install_chart_tls.
+install_cert_manager() {
+  log "install cert-manager $CERT_MANAGER_VERSION (Gateway API support)"
+  kind_load_image "$CM_CONTROLLER_IMAGE"
+  kind_load_image "$CM_WEBHOOK_IMAGE"
+  kind_load_image "$CM_CAINJECTOR_IMAGE"
+  kind_load_image "$CM_STARTUPAPICHECK_IMAGE"
+  helm upgrade --install cert-manager "$CM_CHARTS_URL/cert-manager" \
+    --version "$CERT_MANAGER_VERSION" \
+    -n cert-manager --create-namespace \
+    --set crds.enabled=true \
+    --set config.gatewayAPI.enabled=true \
+    --wait --timeout 300s
+}
+
+# install_chart_tls installs the chart with cert-manager enabled. It is an
+# idempotent upgrade --install, so it both creates the TLS resources on a fresh
+# cluster and adds them to an existing core (cert-manager-off) release.
+install_chart_tls() {
+  log "install charts/gateway into $E2E_NAMESPACE with cert-manager enabled"
+  kind_load_image "$EG_ENVOY_IMAGE"
+  helm upgrade --install gateway "$REPO_ROOT/charts/gateway" \
+    -n "$E2E_NAMESPACE" --create-namespace \
+    -f "$REPO_ROOT/_tests/values-tls.yaml"
+}
+
+# use_test_issuer: TEST-ONLY issuer substitution. The chart ships an ACME
+# (Let's Encrypt HTTP01) Issuer; a kind cluster has no public ingress, so
+# HTTP01 can never complete. Delete the chart's Issuer/drycc-issuer (and any
+# CertificateRequest/Order the ACME issuer already started) and recreate a
+# selfSigned Issuer under the same name so Certificate/drycc-auto-tls issues
+# immediately. This never touches the chart's production defaults; production
+# keeps the ACME issuer. A later helm upgrade re-creates the ACME Issuer, so
+# callers re-run this after any chart (re)install.
+use_test_issuer() {
+  log "replace ACME Issuer/drycc-issuer with a test-only selfSigned Issuer"
+  kubectl -n "$E2E_NAMESPACE" delete issuer drycc-issuer --ignore-not-found
+  kubectl -n "$E2E_NAMESPACE" delete certificaterequest,order \
+    -l cert-manager.io/certificate-name=drycc-auto-tls --ignore-not-found
+  kubectl apply -f - << EOF
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: drycc-issuer
+  namespace: $E2E_NAMESPACE
+spec:
+  selfSigned: {}
+EOF
+}
+
 # ------------------------------------------- Gateway API status check steps
 # Each helper is one bounded poll step for wait_for: silent, non-zero until
 # the condition holds. Conditions are read with jsonpath or python3 over
@@ -252,6 +321,63 @@ for parent in parents:
     conds = {c["type"]: c["status"] for c in parent.get("conditions", [])}
     if conds.get("Accepted") != "True" or conds.get("ResolvedRefs") != "True":
         sys.exit(1)
+'
+}
+
+# certificate_ready: Certificate/drycc-auto-tls has Ready=True. With the
+# test-only selfSigned Issuer this converges quickly; a bounded wait still
+# guards against a webhook or controller that never issues.
+certificate_ready() {
+  [ "$(kubectl -n "$E2E_NAMESPACE" get certificate drycc-auto-tls \
+    -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2> /dev/null)" = "True" ]
+}
+
+# tls_secret_present: the issued Secret exists and carries both PEM fields.
+# Envoy Gateway only programs the HTTPS listener once this Secret resolves.
+tls_secret_present() {
+  local crt key
+  crt=$(kubectl -n "$E2E_NAMESPACE" get secret drycc-auto-tls \
+    -o jsonpath='{.data.tls\.crt}' 2> /dev/null) || return 1
+  key=$(kubectl -n "$E2E_NAMESPACE" get secret drycc-auto-tls \
+    -o jsonpath='{.data.tls\.key}' 2> /dev/null) || return 1
+  [ -n "$crt" ] && [ -n "$key" ]
+}
+
+# listenerset_https_listener_programmed: the ListenerSet is Accepted and its
+# https-443-e2e-echo listener is Programmed with at least one attached route.
+# This is the functional TLS listener (it carries the drycc-auto-tls
+# certificateRef); the chart's Gateway-level https-443 listener has no TLS of
+# its own and is not the serving entry point.
+listenerset_https_listener_programmed() {
+  kubectl -n "$E2E_NAMESPACE" get listenerset drycc-listenerset -o json 2> /dev/null \
+    | python3 -c '
+import json, sys
+ls = json.load(sys.stdin)
+conds = ls.get("status", {}).get("conditions", [])
+if not any(c["type"] == "Accepted" and c["status"] == "True" for c in conds):
+    sys.exit(1)
+for l in ls.get("status", {}).get("listeners", []):
+    if l["name"] == "https-443-e2e-echo":
+        lc = {c["type"]: c["status"] for c in l.get("conditions", [])}
+        if lc.get("Programmed") == "True" and l.get("attachedRoutes", 0) >= 1:
+            sys.exit(0)
+sys.exit(1)
+'
+}
+
+# httproute_https_parent_ready: the echo HTTPRoute's https-443-e2e-echo parent
+# is Accepted and ResolvedRefs, proving the route attached to the TLS listener.
+httproute_https_parent_ready() {
+  kubectl -n "$E2E_NAMESPACE" get httproute e2e-echo -o json 2> /dev/null \
+    | python3 -c '
+import json, sys
+route = json.load(sys.stdin)
+for parent in route.get("status", {}).get("parents", []):
+    if parent.get("parentRef", {}).get("sectionName") == "https-443-e2e-echo":
+        conds = {c["type"]: c["status"] for c in parent.get("conditions", [])}
+        if conds.get("Accepted") == "True" and conds.get("ResolvedRefs") == "True":
+            sys.exit(0)
+sys.exit(1)
 '
 }
 
@@ -341,12 +467,52 @@ port_forward_envoy() {
 # start a fresh one and wait for / to respond. A rollout can kill the
 # forward; callers restart before re-asserting.
 restart_port_forward() {
+  stop_port_forward
+  port_forward_envoy
+}
+
+# stop_port_forward: kill and reap the current forward (if any) and clear the
+# PID slot. The harness keeps a single forward at a time; scenarios run
+# sequentially, so the TLS forward replaces the HTTP one.
+stop_port_forward() {
   if [ -n "${PORT_FORWARD_PID:-}" ]; then
     kill "$PORT_FORWARD_PID" 2> /dev/null || true
     wait "$PORT_FORWARD_PID" 2> /dev/null || true
     PORT_FORWARD_PID=
   fi
-  port_forward_envoy
+}
+
+# Local port the Envoy data-plane Service port 443 is forwarded to. The tls
+# scenario reaches the ClusterIP Service's HTTPS listener through this forward
+# (no MetalLB in kind).
+PORT_FORWARD_TLS_LOCAL_PORT=${PORT_FORWARD_TLS_LOCAL_PORT:-18443}
+
+# envoy_https_responding: one bounded poll step, true when the forwarded TLS
+# port answers any HTTPS response (even 404). -k accepts the test-only
+# selfSigned certificate. The probe MUST send SNI echo.example.test: Envoy's
+# HTTPS filter chain is hostname-specific (the ListenerSet listener), so a
+# bare https://127.0.0.1/ with no SNI matches no filter chain and is closed.
+# A dead forward or unprogrammed listener fails to connect/handshake (non-zero).
+envoy_https_responding() {
+  curl -sk -o /dev/null --max-time 2 \
+    --resolve "echo.example.test:$PORT_FORWARD_TLS_LOCAL_PORT:127.0.0.1" \
+    "https://echo.example.test:$PORT_FORWARD_TLS_LOCAL_PORT/"
+}
+
+# port_forward_envoy_tls: forward local PORT_FORWARD_TLS_LOCAL_PORT to the
+# data-plane Service port 443 in the background, record the PID for cleanup,
+# and wait until the TLS port responds. Replaces any earlier (HTTP) forward.
+port_forward_envoy_tls() {
+  require_cmd curl
+  local svc
+  svc=$(envoy_service)
+  stop_port_forward
+  log "port-forward service/$svc $PORT_FORWARD_TLS_LOCAL_PORT:443 in $E2E_NAMESPACE"
+  kubectl -n "$E2E_NAMESPACE" port-forward "service/$svc" \
+    "$PORT_FORWARD_TLS_LOCAL_PORT:443" > "$E2E_TMP/port-forward-tls.log" 2>&1 &
+  PORT_FORWARD_PID=$!
+  wait_for 60 envoy_https_responding \
+    || fail "TLS port-forward to service/$svc did not answer on 127.0.0.1:$PORT_FORWARD_TLS_LOCAL_PORT within 60s"
 }
 
 # Container runtime kind talks to; mirrors setup_kind's provider choice.
@@ -445,8 +611,14 @@ dump_diagnostics() {
       > "$dir/eg-logs.txt" 2>&1
     kubectl -n "$E2E_NAMESPACE" get pods,deploy,svc,endpoints -o wide \
       > "$dir/namespace-resources.txt" 2>&1
+    kubectl -n cert-manager get pods -o wide > "$dir/cert-manager-pods.txt" 2>&1
+    kubectl -n cert-manager logs deployment/cert-manager --tail=100 \
+      > "$dir/cert-manager-logs.txt" 2>&1
+    kubectl -n "$E2E_NAMESPACE" get certificate,issuer,certificaterequest,order -o yaml \
+      > "$dir/tls-resources.yaml" 2>&1
     tail -n 20 "$dir/eg-pods.txt" >&2
     tail -n 20 "$dir/namespace-resources.txt" >&2
+    tail -n 20 "$dir/cert-manager-pods.txt" >&2
   fi
 }
 

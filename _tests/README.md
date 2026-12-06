@@ -41,8 +41,9 @@ shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `e2e_cluster_name`, `setup_kind`, `cleanup`, `dump_diagnostics`, the
 Envoy Gateway install helpers, and the Gateway API status check steps),
 mirroring the Passport/Controller harness conventions. The core profile
-runs `install`, `programming`, then `http-routing`; TLS and upgrade
-scenarios land in later tasks.
+runs `install`, `programming`, then `http-routing`; the extended profile
+appends `tls` (cert-manager issuance and HTTPS routing). The upgrade
+scenario lands in a later task.
 
 The `install` scenario matches Workflow `install_gateway`:
 
@@ -99,6 +100,47 @@ and not merely HTTP 200. The negative request with an unknown Host
 (`curl -s -o /dev/null -w '%{http_code}'`); any other code fails with the
 code and response body.
 
+The `tls` scenario (extended profile) asserts cert-manager issuance and live
+HTTPS routing. It is self-contained: the base install helpers
+(`install_gateway_crds`, `install_envoy_gateway`, `install_gateway_class`,
+`install_echo_backend`) are idempotent, so `E2E_ONLY=tls` works on a fresh
+cluster as well as after the core scenarios. The order is fixed by
+dependencies: cert-manager's Gateway API support needs the Gateway API CRDs,
+and the chart's `Certificate`/`Issuer` need cert-manager's CRDs.
+
+1. `install_cert_manager` preloads the cert-manager controller, webhook,
+   cainjector, and startupapicheck images into kind (the chart runs a
+   startupapicheck Job that `helm --wait` blocks on), then installs the chart
+   with `crds.enabled=true` and `config.gatewayAPI.enabled=true`. The pinned
+   release is **v1.21.3**: `config.gatewayAPI.enabled`
+   (`ControllerConfiguration.gatewayAPI`) only exists from cert-manager
+   v1.21.0; older releases spell the toggle `enableGatewayAPI`.
+2. `install_chart_tls` installs `charts/gateway` with `_tests/values-tls.yaml`
+   (the same echo app as `values.yaml` but `global.certManagerEnabled: true`),
+   adding the `https-443` listeners, `Certificate/drycc-auto-tls`, and
+   `Issuer/drycc-issuer`.
+3. `use_test_issuer` is a **test-only** substitution: the chart ships an ACME
+   (Let's Encrypt HTTP01) Issuer, but a kind cluster has no public ingress and
+   can never satisfy HTTP01. It deletes the chart's `Issuer/drycc-issuer` (and
+   any ACME `CertificateRequest`/`Order` already started) and recreates a
+   `selfSigned` Issuer under the same name, so the Certificate issues
+   immediately. The chart's production defaults are unchanged; a later helm
+   upgrade re-creates the ACME Issuer, so the scenario re-runs this after any
+   chart (re)install.
+4. Bounded waits assert `Certificate/drycc-auto-tls` `Ready=True`, the
+   `drycc-auto-tls` Secret carries `tls.crt`/`tls.key`, the Gateway stays
+   Accepted/Programmed, the ListenerSet's `https-443-e2e-echo` listener is
+   Programmed with attached routes, and the echo HTTPRoute's
+   `https-443-e2e-echo` parent is Accepted/ResolvedRefs. The functional TLS
+   listener is the ListenerSet's (it carries the `drycc-auto-tls`
+   certificateRef); the chart's Gateway-level `https-443` listener has no TLS
+   of its own.
+5. `port_forward_envoy_tls` forwards `18443:443` to the data-plane ClusterIP
+   Service (replacing the HTTP forward), and
+   `curl -fsSk --resolve echo.example.test:18443:127.0.0.1
+   https://echo.example.test:18443/` must return the exact echo body
+   (`echo_expected_text`). `-k` accepts the test-only selfSigned certificate.
+
 ### Prerequisites
 
 - `podman`, `kind` (pinned **v0.32.0**, override with `KIND_VERSION`),
@@ -147,6 +189,16 @@ Environment:
   digest: `podman save` rewrites the image manifest, so a digest-pinned
   reference can never resolve from a preloaded archive. Override it
   together with `ENVOY_GATEWAY_VERSION`.
+- `CERT_MANAGER_VERSION` — cert-manager chart release for the `tls` scenario
+  (default `v1.21.3`; `config.gatewayAPI.enabled` requires v1.21+).
+- `CM_CHARTS_URL` — OCI registry for the cert-manager chart (default
+  `oci://quay.io/jetstack/charts`). Override like `EG_CHARTS_URL` when the
+  upstream registry is unreachable.
+- `CM_CONTROLLER_IMAGE`, `CM_WEBHOOK_IMAGE`, `CM_CAINJECTOR_IMAGE`,
+  `CM_STARTUPAPICHECK_IMAGE` — cert-manager images preloaded into kind
+  (default `quay.io/jetstack/cert-manager-<component>:$CERT_MANAGER_VERSION`).
+- `PORT_FORWARD_TLS_LOCAL_PORT` — local port for the HTTPS data-plane forward
+  (default `18443`).
 
 Each fresh run creates a unique `drycc-gateway-e2e-<pid>-<epoch>` cluster.
 `cleanup` deletes only that cluster (never a blanket `kind delete
@@ -172,4 +224,9 @@ GatewayNamespace mode, image preloads), the routing helpers
 (`envoy_service` label discovery and its zero/multiple-match failures,
 `port_forward_envoy` background forward and readiness wait,
 `restart_port_forward` PID replacement, `echo_expected_text` reading the
-`-text` body), and the orchestrator `--list`/unknown-scenario behavior.
+`-text` body), the TLS helpers (`install_cert_manager` image preloads and
+Gateway API flag, `CM_CHARTS_URL`, `install_chart_tls` values,
+`use_test_issuer` selfSigned substitution, the Certificate/Secret/ListenerSet/
+HTTPRoute TLS status steps, `port_forward_envoy_tls` 18443:443 forward and
+HTTP-forward replacement), and the orchestrator `--list`/unknown-scenario
+behavior.
