@@ -1,0 +1,30 @@
+#!/usr/bin/env bash
+# Static render gate: helm template both values sets and assert the
+# Gateway API wiring. PyYAML is installed into a throwaway venv under
+# ${TMPDIR:-/tmp} (never the host user site) and removed on exit.
+set -euo pipefail
+
+repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+work_dir="$(mktemp -d "${TMPDIR:-/tmp}/gateway-render.XXXXXX")"
+cleanup() { rm -rf "$work_dir"; }
+trap cleanup EXIT
+
+python3 -m venv "$work_dir/venv"
+"$work_dir/venv/bin/pip" install --quiet --disable-pip-version-check "pyyaml==6.0.2"
+venv_python="$work_dir/venv/bin/python"
+
+cd "$repo_root"
+"$venv_python" -m unittest _tests/test_render_assertions.py -v
+
+for mode in default cert-manager; do
+  values="_tests/render-values.yaml"
+  if [ "$mode" = "cert-manager" ]; then
+    values="_tests/render-values-tls.yaml"
+  fi
+  rendered="$work_dir/rendered-$mode.yaml"
+  helm template drycc-gateway charts/gateway -f "$values" > "$rendered"
+  "$venv_python" _tests/render-assertions.py --mode "$mode" "$rendered"
+  echo "render assertions passed: $mode"
+done
+
+echo "render gate passed (default, cert-manager)"

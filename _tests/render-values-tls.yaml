@@ -1,0 +1,21 @@
+# Values for the static render gate with cert-manager enabled: asserts the
+# https-443 listeners, TLS certificateRefs, Certificate, and Issuer.
+gatewayClass: eg
+
+global:
+  platformDomain: example.test
+  certManagerEnabled: true
+
+apps:
+- name: e2e-echo
+  hostname: echo.example.test
+  protocol: HTTP
+  services:
+  - name: e2e-echo
+    port: 8080
+- name: e2e-tcp
+  port: 9000
+  protocol: TCP
+  services:
+  - name: e2e-tcp
+    port: 9000

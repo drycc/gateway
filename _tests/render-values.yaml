@@ -1,0 +1,21 @@
+# Values for the static render gate: one HTTP app and one TCP app so both
+# route parentRef shapes (ListenerSet and Gateway) are asserted.
+gatewayClass: eg
+
+global:
+  platformDomain: example.test
+  certManagerEnabled: false
+
+apps:
+- name: e2e-echo
+  hostname: echo.example.test
+  protocol: HTTP
+  services:
+  - name: e2e-echo
+    port: 8080
+- name: e2e-tcp
+  port: 9000
+  protocol: TCP
+  services:
+  - name: e2e-tcp
+    port: 9000

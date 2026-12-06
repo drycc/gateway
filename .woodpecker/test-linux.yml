@@ -1,0 +1,15 @@
+labels:
+  type: exec
+  platform: linux/amd64
+
+steps:
+- name: test
+  image: bash
+  commands:
+  - _tests/test-render.sh
+  when:
+    event:
+    - pull_request
+    - push
+    - tag
+    - cron
