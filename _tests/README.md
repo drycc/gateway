@@ -10,14 +10,18 @@ for two values sets and asserts the Gateway API wiring with
   (`e2e-echo`, hostname `echo.example.test`) and one TCP app (`e2e-tcp`,
   port 9000), cert-manager disabled.
 - `render-values-tls.yaml` (cert-manager mode): the same apps with
-  `global.certManagerEnabled: true`.
+  `global.certManagerEnabled: true`. The Gateway-level `https-443` listener
+  must carry `tls.mode: Terminate` with a `drycc-auto-tls` certificateRef
+  (an HTTPS listener without TLS is marked Invalid per-listener by Envoy
+  Gateway); in default mode the listener must not render at all.
 
 ### Python dependency
 
 The assertions require PyYAML, pinned to **pyyaml==6.0.2**. The test
-runner creates a temporary virtualenv under `${TMPDIR:-/tmp}`, installs
-the pinned version there, and removes it on exit. Nothing is installed
-into the host user site.
+runner first checks that `python3 -m venv` works and fails clearly when the
+venv module is missing, then creates a temporary virtualenv under
+`${TMPDIR:-/tmp}`, installs the pinned version there (PyPI egress required),
+and removes it on exit. Nothing is installed into the host user site.
 
 ### Running
 
@@ -90,7 +94,8 @@ The `http-routing` scenario sends real HTTP through the Envoy data plane.
 `envoy_service` discovers the data-plane Service by the
 `gateway.envoyproxy.io/owning-gateway-name=drycc-gateway` label in
 `drycc-gateway` (it fails loudly, naming them, if zero or multiple Services
-match). `port_forward_envoy` forwards `18080:80` to that ClusterIP Service
+match, and fails with the captured stderr when kubectl itself fails).
+`port_forward_envoy` forwards `18080:80` to that ClusterIP Service
 in the background (no MetalLB in kind), records the PID for `cleanup`, and
 waits until `/` responds. The forward is restartable: a rollout can kill it,
 so `restart_port_forward` kills/reaps the old PID and starts a fresh forward
@@ -164,12 +169,13 @@ and the chart's `Certificate`/`Issuer` need cert-manager's CRDs.
    chart (re)install.
 4. Bounded waits assert `Certificate/drycc-auto-tls` `Ready=True`, the
    `drycc-auto-tls` Secret carries `tls.crt`/`tls.key`, the Gateway stays
-   Accepted/Programmed, the ListenerSet's `https-443-e2e-echo` listener is
-   Programmed with attached routes, and the echo HTTPRoute's
-   `https-443-e2e-echo` parent is Accepted/ResolvedRefs. The functional TLS
-   listener is the ListenerSet's (it carries the `drycc-auto-tls`
-   certificateRef); the chart's Gateway-level `https-443` listener has no TLS
-   of its own.
+   Accepted/Programmed, the Gateway-level `https-443` listener is
+   Programmed (`gateway_https_listener_programmed`), the ListenerSet's
+   `https-443-e2e-echo` listener is Programmed with attached routes, and
+   the echo HTTPRoute's `https-443-e2e-echo` parent is Accepted/ResolvedRefs.
+   Both HTTPS listeners carry the `drycc-auto-tls` certificateRef; the
+   ListenerSet's hostname-specific listener is the serving entry point the
+   live HTTPS request exercises.
 5. `port_forward_envoy_tls` forwards `18443:443` to the data-plane ClusterIP
    Service (replacing the HTTP forward), and
    `curl -fsSk --resolve echo.example.test:18443:127.0.0.1
@@ -179,8 +185,13 @@ and the chart's `Certificate`/`Issuer` need cert-manager's CRDs.
 ### Prerequisites
 
 - `podman`, `kind` (pinned **v0.32.0**, override with `KIND_VERSION`),
-  `kubectl`, and `helm` v4 on `PATH`. `setup_kind` records their versions
-  and fails loudly when a pin is not met.
+  `kubectl`, `helm` v4, `python3`, and `curl` on `PATH`. `setup_kind`
+  records the tool versions and fails loudly when a pin is not met or a
+  required command is missing.
+- The chart release and the echo backends always install into the fixed
+  namespace `drycc-gateway`: the `_tests` manifests hardcode it and the
+  chart routes use namespace-local `backendRefs`. There is no namespace
+  override (matching Storage's fixed `NAMESPACE` convention).
 - Rootless podman requires cgroup v2 with user delegation; the preflight
   fails loudly on rootless cgroup v1 instead of deep inside cluster
   creation. The harness always selects the podman provider
@@ -204,8 +215,6 @@ Environment:
   its kubeconfig lives under `~/.cache/drycc-gateway-e2e/`.
 - `E2E_KEEP=1` — keep the cluster and artifacts after the run.
 - `E2E_ONLY=<scenario>` — run one scenario (hyphenated name).
-- `DEV_REGISTRY` — image registry coordinates (default
-  `registry.drycc.cc`).
 - `EG_CHARTS_URL` — OCI registry for the official Envoy Gateway charts
   (default `oci://docker.io/envoyproxy`). Helm has no registry-mirror
   mechanism; when docker.io is unreachable, set
@@ -256,15 +265,18 @@ is pulled. Covers missing-tool failure, cluster naming, cleanup surgery
 preflight, the install helpers (standard-channel render, server-side
 apply, the ListenerSet assertion and its loud failure, `EG_CHARTS_URL`,
 GatewayNamespace mode, image preloads), the routing helpers
-(`envoy_service` label discovery and its zero/multiple-match failures,
-`port_forward_envoy` background forward and readiness wait,
+(`envoy_service` label discovery, its zero/multiple-match failures, and
+its kubectl-failure diagnostic, `port_forward_envoy` background forward
+and readiness wait,
 `restart_port_forward` PID replacement, `echo_expected_text` reading the
 `-text` body), the TLS helpers (`install_cert_manager` image preloads and
 Gateway API flag, `CM_CHARTS_URL`, `install_chart_tls` values,
-`use_test_issuer` selfSigned substitution, the Certificate/Secret/ListenerSet/
-HTTPRoute TLS status steps, `port_forward_envoy_tls` 18443:443 forward and
-HTTP-forward replacement), the upgrade helpers (`upgrade_chart` values and
-`--wait --timeout 10m`, `install_echo_backend_2` preload/apply/rollout,
+`use_test_issuer` selfSigned substitution, the Certificate/Secret/
+Gateway/ListenerSet/HTTPRoute TLS status steps including
+`gateway_https_listener_programmed`, `port_forward_envoy_tls` 18443:443
+forward and HTTP-forward replacement), the upgrade helpers
+(`upgrade_chart` values and `--wait --timeout 10m`,
+`install_echo_backend_2` preload/apply/rollout,
 `echo_expected_text` reading a named manifest, the parameterized
 `httproute_parents_ready`, `httproute_absent` NotFound-only deletion,
 `httproute_owned_by_release` release-label ownership,
@@ -293,10 +305,19 @@ documented defaults.
 for **both** the static render gate and the E2E pipelines. A failing render or
 E2E run therefore blocks the chart from being pushed, on `push` and on `tag`.
 
-The `type: e2e` agent must already provide `podman`, `kind`, `kubectl`, `helm`,
-`python3`, and nested-container support (kind nodes run inside the agent). The
-pipelines assume a provisioned runner; they never create or configure one.
-Extended runs need more CPU and memory than the core profile.
+The CI agents have hard prerequisites; the pipelines assume provisioned
+runners and never create or configure one:
+
+- The `type: exec` agent (render gate, chart publication) needs `python3`
+  with the `venv` module and PyPI egress: `test-render.sh` installs pinned
+  PyYAML into a throwaway venv and fails clearly when `python3 -m venv` is
+  unavailable.
+- The `type: e2e` agent needs `podman`, `kind`, `kubectl`, `helm`,
+  `python3`, `curl`, and nested-container support (kind nodes run inside
+  the agent). Extended runs need more CPU and memory than the core profile.
+
+Publication is intentionally gated on **both** agents passing their gates
+(`chart.yaml` `depends_on: [test-linux, e2e-linux]`).
 
 ## Verification evidence
 
@@ -347,7 +368,27 @@ warm from earlier runs, so preloads were fast):
 | `tls` | — | 42 s |
 
 A supplementary `E2E_ONLY=tls E2E_KEEP=1 _tests/gateway-e2e.sh` run (PASS)
-captured live Gateway/ListenerSet status for the design's §11 product
-observation (Gateway-level `https-443` listener `Programmed=False`, reason
-`Invalid`, while the ListenerSet HTTPS listener serves TLS); that run's
-cluster was deleted afterwards.
+captured live Gateway/ListenerSet status showing the Gateway-level
+`https-443` listener `Programmed=False` (reason `Invalid`, no TLS block)
+while the ListenerSet HTTPS listener served TLS; that run's cluster was
+deleted afterwards. The follow-up fix gives the Gateway-level listener the
+same `drycc-auto-tls` certificateRef, and the `tls` scenario now asserts
+that listener is Programmed (design §11).
+
+### Follow-up hardening evidence
+
+Recorded on **2026-12-06** on branch `fix/gateway-e2e-followups` (commit
+`fix(gateway): harden https listener and e2e diagnostics`), on the same
+rootless podman host class with warm host-side image caches:
+
+| Command | Result |
+|---|---|
+| `_tests/test-render.sh` | PASS (14 unit tests; default + cert-manager render assertions, including the Gateway `https-443` TLS wiring) |
+| `bash _tests/test_e2e_lib.sh` | PASS (63 checks, including the kubectl-failure diagnostic and `gateway_https_listener_programmed`) |
+| `PROFILE=extended _tests/gateway-e2e.sh` | PASS (`install`, `programming`, `http-routing`, `upgrade`, `tls`); exit 0, ~120 s wall |
+
+The extended run created the fresh cluster
+`drycc-gateway-e2e-1799255-1796531060`, logged
+`Gateway/drycc-gateway https-443 listener Programmed=True` (the new
+assertion locking the chart fix), and auto-deleted the cluster afterwards;
+the user's unrelated `-dev` clusters were untouched.

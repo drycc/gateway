@@ -10,7 +10,6 @@
 #   E2E_REUSE=1            reuse a fixed kind cluster for development
 #   E2E_KEEP=1             keep the cluster and artifacts when the run fails
 #   E2E_ONLY=<scenario>    run one scenario
-#   DEV_REGISTRY           image registry coordinates (see _tests/README.md)
 #   KIND_VERSION           pinned kind release (default: v0.32.0)
 #   EG_CHARTS_URL          OCI registry for Envoy Gateway charts
 #                          (default: oci://docker.io/envoyproxy)
@@ -37,8 +36,7 @@ PROFILE=${PROFILE:-core}
 E2E_REUSE=${E2E_REUSE:-0}
 E2E_KEEP=${E2E_KEEP:-0}
 E2E_ONLY=${E2E_ONLY:-}
-DEV_REGISTRY=${DEV_REGISTRY:-registry.drycc.cc}
-export DEV_REGISTRY REPO_ROOT
+export REPO_ROOT
 export PROFILE E2E_REUSE E2E_KEEP E2E_ONLY
 
 CLUSTER=${CLUSTER:-$(e2e_cluster_name)}
@@ -175,6 +173,9 @@ scenario_tls() {
   log "Secret/drycc-auto-tls present with tls.crt and tls.key"
   wait_for 300 gateway_accepted_programmed \
     || fail "Gateway/drycc-gateway not Accepted=True and Programmed=True after TLS install within 300s"
+  wait_for 300 gateway_https_listener_programmed \
+    || fail "Gateway/drycc-gateway listener https-443 not Programmed=True after TLS install within 300s"
+  log "Gateway/drycc-gateway https-443 listener Programmed=True"
   wait_for 300 listenerset_https_listener_programmed \
     || fail "ListenerSet listener https-443-e2e-echo not Programmed with attached routes within 300s"
   log "ListenerSet/drycc-listenerset https-443-e2e-echo Programmed with attached routes"

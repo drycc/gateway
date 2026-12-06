@@ -54,9 +54,10 @@ e2e_cluster_name() {
 # Passport/Controller harnesses; helm v4 matches the render gate.
 KIND_VERSION=${KIND_VERSION:-v0.32.0}
 
-# Namespace the drycc gateway chart and the echo backend are installed in;
-# chart routes use namespace-local backendRefs.
-E2E_NAMESPACE=${E2E_NAMESPACE:-drycc-gateway}
+# Fixed namespace the drycc gateway chart and the echo backend are installed
+# in; the _tests manifests hardcode it and chart routes use namespace-local
+# backendRefs. Not configurable (Storage's fixed NAMESPACE convention).
+GATEWAY_NAMESPACE=drycc-gateway
 
 # Envoy Gateway release pinned to Workflow install_gateway. EG_CHARTS_URL
 # makes the OCI chart registry configurable: point it at a mirror such as
@@ -208,19 +209,19 @@ EOF
 }
 
 install_chart() {
-  log "install charts/gateway into $E2E_NAMESPACE"
+  log "install charts/gateway into $GATEWAY_NAMESPACE"
   # Installing the chart creates the Gateway, which spawns the Envoy data
   # plane; preload its image for the same egress reason as the controller.
   kind_load_image "$EG_ENVOY_IMAGE"
   helm upgrade --install gateway "$REPO_ROOT/charts/gateway" \
-    -n "$E2E_NAMESPACE" --create-namespace \
+    -n "$GATEWAY_NAMESPACE" --create-namespace \
     -f "$REPO_ROOT/_tests/values.yaml"
 }
 
 install_echo_backend() {
   kind_load_image "$ECHO_IMAGE"
   kubectl apply -f "$REPO_ROOT/_tests/echo.yaml"
-  kubectl -n "$E2E_NAMESPACE" rollout status deployment/e2e-echo --timeout=300s
+  kubectl -n "$GATEWAY_NAMESPACE" rollout status deployment/e2e-echo --timeout=300s
 }
 
 # install_echo_backend_2 installs the second echo backend the upgrade scenario
@@ -229,7 +230,7 @@ install_echo_backend() {
 install_echo_backend_2() {
   kind_load_image "$ECHO_IMAGE"
   kubectl apply -f "$REPO_ROOT/_tests/echo-2.yaml"
-  kubectl -n "$E2E_NAMESPACE" rollout status deployment/e2e-echo-2 --timeout=300s
+  kubectl -n "$GATEWAY_NAMESPACE" rollout status deployment/e2e-echo-2 --timeout=300s
 }
 
 # install_cert_manager installs cert-manager with Gateway API support. The
@@ -255,10 +256,10 @@ install_cert_manager() {
 # idempotent upgrade --install, so it both creates the TLS resources on a fresh
 # cluster and adds them to an existing core (cert-manager-off) release.
 install_chart_tls() {
-  log "install charts/gateway into $E2E_NAMESPACE with cert-manager enabled"
+  log "install charts/gateway into $GATEWAY_NAMESPACE with cert-manager enabled"
   kind_load_image "$EG_ENVOY_IMAGE"
   helm upgrade --install gateway "$REPO_ROOT/charts/gateway" \
-    -n "$E2E_NAMESPACE" --create-namespace \
+    -n "$GATEWAY_NAMESPACE" --create-namespace \
     -f "$REPO_ROOT/_tests/values-tls.yaml"
 }
 
@@ -269,9 +270,9 @@ install_chart_tls() {
 # subsequent status/traffic assertions observe a settled release.
 upgrade_chart() {
   local values=$1
-  log "upgrade charts/gateway in $E2E_NAMESPACE with $(basename "$values")"
+  log "upgrade charts/gateway in $GATEWAY_NAMESPACE with $(basename "$values")"
   helm upgrade --install gateway "$REPO_ROOT/charts/gateway" \
-    -n "$E2E_NAMESPACE" --create-namespace \
+    -n "$GATEWAY_NAMESPACE" --create-namespace \
     -f "$values" --wait --timeout 10m
 }
 
@@ -285,15 +286,15 @@ upgrade_chart() {
 # callers re-run this after any chart (re)install.
 use_test_issuer() {
   log "replace ACME Issuer/drycc-issuer with a test-only selfSigned Issuer"
-  kubectl -n "$E2E_NAMESPACE" delete issuer drycc-issuer --ignore-not-found
-  kubectl -n "$E2E_NAMESPACE" delete certificaterequest,order \
+  kubectl -n "$GATEWAY_NAMESPACE" delete issuer drycc-issuer --ignore-not-found
+  kubectl -n "$GATEWAY_NAMESPACE" delete certificaterequest,order \
     -l cert-manager.io/certificate-name=drycc-auto-tls --ignore-not-found
   kubectl apply -f - << EOF
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
   name: drycc-issuer
-  namespace: $E2E_NAMESPACE
+  namespace: $GATEWAY_NAMESPACE
 spec:
   selfSigned: {}
 EOF
@@ -311,9 +312,9 @@ gatewayclass_accepted() {
 
 gateway_accepted_programmed() {
   local accepted programmed
-  accepted=$(kubectl -n "$E2E_NAMESPACE" get gateway drycc-gateway \
+  accepted=$(kubectl -n "$GATEWAY_NAMESPACE" get gateway drycc-gateway \
     -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2> /dev/null)
-  programmed=$(kubectl -n "$E2E_NAMESPACE" get gateway drycc-gateway \
+  programmed=$(kubectl -n "$GATEWAY_NAMESPACE" get gateway drycc-gateway \
     -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}' 2> /dev/null)
   [ "$accepted" = "True" ] && [ "$programmed" = "True" ]
 }
@@ -330,7 +331,7 @@ wait_gateway_programmed() {
 }
 
 listenerset_accepted_with_echo_listener() {
-  kubectl -n "$E2E_NAMESPACE" get listenerset drycc-listenerset -o json 2> /dev/null \
+  kubectl -n "$GATEWAY_NAMESPACE" get listenerset drycc-listenerset -o json 2> /dev/null \
     | python3 -c '
 import json, sys
 ls = json.load(sys.stdin)
@@ -347,7 +348,7 @@ sys.exit(0 if "http-80-e2e-echo" in names else 1)
 # added e2e-echo-2 route with the same step.
 httproute_parents_ready() {
   local name=${1:-e2e-echo}
-  kubectl -n "$E2E_NAMESPACE" get httproute "$name" -o json 2> /dev/null \
+  kubectl -n "$GATEWAY_NAMESPACE" get httproute "$name" -o json 2> /dev/null \
     | python3 -c '
 import json, sys
 route = json.load(sys.stdin)
@@ -366,7 +367,7 @@ for parent in parents:
 # polling, so a transient failure can never falsely assert deletion.
 httproute_absent() {
   local name=$1 out
-  out=$(kubectl -n "$E2E_NAMESPACE" get httproute "$name" 2>&1) && return 1
+  out=$(kubectl -n "$GATEWAY_NAMESPACE" get httproute "$name" 2>&1) && return 1
   printf '%s' "$out" | grep -q 'NotFound'
 }
 
@@ -375,7 +376,7 @@ httproute_absent() {
 # after an upgrade. This is the ownership half of the idempotency assertion.
 httproute_owned_by_release() {
   local name=$1
-  [ "$(kubectl -n "$E2E_NAMESPACE" get httproute "$name" \
+  [ "$(kubectl -n "$GATEWAY_NAMESPACE" get httproute "$name" \
     -o jsonpath='{.metadata.labels.release}' 2> /dev/null)" = "gateway" ]
 }
 
@@ -383,7 +384,7 @@ httproute_owned_by_release() {
 # test-only selfSigned Issuer this converges quickly; a bounded wait still
 # guards against a webhook or controller that never issues.
 certificate_ready() {
-  [ "$(kubectl -n "$E2E_NAMESPACE" get certificate drycc-auto-tls \
+  [ "$(kubectl -n "$GATEWAY_NAMESPACE" get certificate drycc-auto-tls \
     -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2> /dev/null)" = "True" ]
 }
 
@@ -391,20 +392,43 @@ certificate_ready() {
 # Envoy Gateway only programs the HTTPS listener once this Secret resolves.
 tls_secret_present() {
   local crt key
-  crt=$(kubectl -n "$E2E_NAMESPACE" get secret drycc-auto-tls \
+  crt=$(kubectl -n "$GATEWAY_NAMESPACE" get secret drycc-auto-tls \
     -o jsonpath='{.data.tls\.crt}' 2> /dev/null) || return 1
-  key=$(kubectl -n "$E2E_NAMESPACE" get secret drycc-auto-tls \
+  key=$(kubectl -n "$GATEWAY_NAMESPACE" get secret drycc-auto-tls \
     -o jsonpath='{.data.tls\.key}' 2> /dev/null) || return 1
   [ -n "$crt" ] && [ -n "$key" ]
 }
 
+# gateway_https_listener_programmed: the Gateway-level https-443 listener is
+# Programmed=True (and Accepted=True when that condition is present). The
+# chart gives this listener the same drycc-auto-tls certificateRef as the
+# ListenerSet's HTTPS listener; without TLS, Envoy Gateway marks it Invalid
+# per-listener. This locks the chart's Gateway-level TLS wiring.
+gateway_https_listener_programmed() {
+  kubectl -n "$GATEWAY_NAMESPACE" get gateway drycc-gateway -o json 2> /dev/null \
+    | python3 -c '
+import json, sys
+gw = json.load(sys.stdin)
+for l in gw.get("status", {}).get("listeners", []):
+    if l["name"] == "https-443":
+        lc = {c["type"]: c["status"] for c in l.get("conditions", [])}
+        if lc.get("Programmed") != "True":
+            sys.exit(1)
+        if "Accepted" in lc and lc["Accepted"] != "True":
+            sys.exit(1)
+        sys.exit(0)
+sys.exit(1)
+'
+}
+
 # listenerset_https_listener_programmed: the ListenerSet is Accepted and its
 # https-443-e2e-echo listener is Programmed with at least one attached route.
-# This is the functional TLS listener (it carries the drycc-auto-tls
-# certificateRef); the chart's Gateway-level https-443 listener has no TLS of
-# its own and is not the serving entry point.
+# This is the hostname-specific serving entry point for TLS traffic (it
+# carries the drycc-auto-tls certificateRef); the Gateway-level https-443
+# listener carries the same certificate and is asserted separately by
+# gateway_https_listener_programmed.
 listenerset_https_listener_programmed() {
-  kubectl -n "$E2E_NAMESPACE" get listenerset drycc-listenerset -o json 2> /dev/null \
+  kubectl -n "$GATEWAY_NAMESPACE" get listenerset drycc-listenerset -o json 2> /dev/null \
     | python3 -c '
 import json, sys
 ls = json.load(sys.stdin)
@@ -423,7 +447,7 @@ sys.exit(1)
 # httproute_https_parent_ready: the echo HTTPRoute's https-443-e2e-echo parent
 # is Accepted and ResolvedRefs, proving the route attached to the TLS listener.
 httproute_https_parent_ready() {
-  kubectl -n "$E2E_NAMESPACE" get httproute e2e-echo -o json 2> /dev/null \
+  kubectl -n "$GATEWAY_NAMESPACE" get httproute e2e-echo -o json 2> /dev/null \
     | python3 -c '
 import json, sys
 route = json.load(sys.stdin)
@@ -442,13 +466,13 @@ sys.exit(1)
 envoy_dataplane_ready() {
   local selector='gateway.envoyproxy.io/owning-gateway-name=drycc-gateway'
   local deploy svc
-  deploy=$(kubectl -n "$E2E_NAMESPACE" get deployment -l "$selector" -o name 2> /dev/null)
+  deploy=$(kubectl -n "$GATEWAY_NAMESPACE" get deployment -l "$selector" -o name 2> /dev/null)
   [ -n "$deploy" ] || return 1
-  svc=$(kubectl -n "$E2E_NAMESPACE" get service -l "$selector" -o name 2> /dev/null)
+  svc=$(kubectl -n "$GATEWAY_NAMESPACE" get service -l "$selector" -o name 2> /dev/null)
   [ -n "$svc" ] || return 1
-  kubectl -n "$E2E_NAMESPACE" wait --for=condition=Available "$deploy" --timeout=5s \
+  kubectl -n "$GATEWAY_NAMESPACE" wait --for=condition=Available "$deploy" --timeout=5s \
     > /dev/null 2>&1 || return 1
-  kubectl -n "$E2E_NAMESPACE" get endpoints -l "$selector" -o json 2> /dev/null \
+  kubectl -n "$GATEWAY_NAMESPACE" get endpoints -l "$selector" -o json 2> /dev/null \
     | python3 -c '
 import json, sys
 items = json.load(sys.stdin).get("items", [])
@@ -468,19 +492,23 @@ sys.exit(1)
 PORT_FORWARD_LOCAL_PORT=${PORT_FORWARD_LOCAL_PORT:-18080}
 
 # envoy_service: print the data-plane Service name discovered by the
-# owning-gateway label in the Gateway namespace, never a guessed name. Fail
-# loudly when zero or multiple Services match, naming what was found.
+# owning-gateway label in the Gateway namespace, never a guessed name. A
+# kubectl failure fails with its stderr (never collapsed into "no match");
+# zero or multiple matching Services fail loudly, naming what was found.
 envoy_service() {
   local selector='gateway.envoyproxy.io/owning-gateway-name=drycc-gateway'
   local names
-  names=$(kubectl -n "$E2E_NAMESPACE" get service -l "$selector" \
-    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' 2> /dev/null) || names=
+  if ! names=$(kubectl -n "$GATEWAY_NAMESPACE" get service -l "$selector" \
+    -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' \
+    2> "$E2E_TMP/envoy-service.err"); then
+    fail "kubectl get service failed: $(cat "$E2E_TMP/envoy-service.err")"
+  fi
   case "$names" in
     '')
-      fail "no Envoy data-plane Service matches $selector in namespace $E2E_NAMESPACE"
+      fail "no Envoy data-plane Service matches $selector in namespace $GATEWAY_NAMESPACE"
       ;;
     *$'\n'*)
-      fail "multiple Envoy data-plane Services match $selector in namespace $E2E_NAMESPACE: $(printf '%s' "$names" | tr '\n' ' ')"
+      fail "multiple Envoy data-plane Services match $selector in namespace $GATEWAY_NAMESPACE: $(printf '%s' "$names" | tr '\n' ' ')"
       ;;
   esac
   printf '%s\n' "$names"
@@ -512,8 +540,8 @@ port_forward_envoy() {
   require_cmd curl
   local svc
   svc=$(envoy_service)
-  log "port-forward service/$svc $PORT_FORWARD_LOCAL_PORT:80 in $E2E_NAMESPACE"
-  kubectl -n "$E2E_NAMESPACE" port-forward "service/$svc" \
+  log "port-forward service/$svc $PORT_FORWARD_LOCAL_PORT:80 in $GATEWAY_NAMESPACE"
+  kubectl -n "$GATEWAY_NAMESPACE" port-forward "service/$svc" \
     "$PORT_FORWARD_LOCAL_PORT:80" > "$E2E_TMP/port-forward.log" 2>&1 &
   PORT_FORWARD_PID=$!
   wait_for 60 envoy_http_responding \
@@ -611,23 +639,12 @@ port_forward_envoy_tls() {
   local svc
   svc=$(envoy_service)
   stop_port_forward
-  log "port-forward service/$svc $PORT_FORWARD_TLS_LOCAL_PORT:443 in $E2E_NAMESPACE"
-  kubectl -n "$E2E_NAMESPACE" port-forward "service/$svc" \
+  log "port-forward service/$svc $PORT_FORWARD_TLS_LOCAL_PORT:443 in $GATEWAY_NAMESPACE"
+  kubectl -n "$GATEWAY_NAMESPACE" port-forward "service/$svc" \
     "$PORT_FORWARD_TLS_LOCAL_PORT:443" > "$E2E_TMP/port-forward-tls.log" 2>&1 &
   PORT_FORWARD_PID=$!
   wait_for 60 envoy_https_responding \
     || fail "TLS port-forward to service/$svc did not answer on 127.0.0.1:$PORT_FORWARD_TLS_LOCAL_PORT within 60s"
-}
-
-# Container runtime kind talks to; mirrors setup_kind's provider choice.
-container_runtime() {
-  if [ -n "${KIND_EXPERIMENTAL_PROVIDER:-}" ]; then
-    printf '%s\n' "$KIND_EXPERIMENTAL_PROVIDER"
-  elif command -v docker > /dev/null 2>&1; then
-    printf 'docker\n'
-  else
-    printf 'podman\n'
-  fi
 }
 
 # Rootless podman needs cgroup v2 (with user delegation) for kind nodes;
@@ -649,7 +666,7 @@ check_podman_prerequisites() {
 }
 
 setup_kind() {
-  require_cmd podman kind kubectl helm
+  require_cmd podman kind kubectl helm curl python3
   # This harness always runs kind on podman, even on hosts that have the
   # docker CLI (a shared agent may have no Docker daemon); never override
   # an inherited provider choice.
@@ -713,12 +730,12 @@ dump_diagnostics() {
     kubectl -n envoy-gateway-system get pods -o wide > "$dir/eg-pods.txt" 2>&1
     kubectl -n envoy-gateway-system logs deployment/envoy-gateway --tail=100 \
       > "$dir/eg-logs.txt" 2>&1
-    kubectl -n "$E2E_NAMESPACE" get pods,deploy,svc,endpoints -o wide \
+    kubectl -n "$GATEWAY_NAMESPACE" get pods,deploy,svc,endpoints -o wide \
       > "$dir/namespace-resources.txt" 2>&1
     kubectl -n cert-manager get pods -o wide > "$dir/cert-manager-pods.txt" 2>&1
     kubectl -n cert-manager logs deployment/cert-manager --tail=100 \
       > "$dir/cert-manager-logs.txt" 2>&1
-    kubectl -n "$E2E_NAMESPACE" get certificate,issuer,certificaterequest,order -o yaml \
+    kubectl -n "$GATEWAY_NAMESPACE" get certificate,issuer,certificaterequest,order -o yaml \
       > "$dir/tls-resources.yaml" 2>&1
     tail -n 20 "$dir/eg-pods.txt" >&2
     tail -n 20 "$dir/namespace-resources.txt" >&2

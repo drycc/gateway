@@ -27,7 +27,15 @@ def gateway_doc(mode):
         {"name": "http-80", "port": 80, "protocol": "HTTP"},
     ]
     if mode == "cert-manager":
-        listeners.append({"name": "https-443", "port": 443, "protocol": "HTTPS"})
+        listeners.append({
+            "name": "https-443", "port": 443, "protocol": "HTTPS",
+            "tls": {
+                "mode": "Terminate",
+                "certificateRefs": [
+                    {"group": "", "kind": "Secret", "name": "drycc-auto-tls"},
+                ],
+            },
+        })
     return {
         "apiVersion": "gateway.networking.k8s.io/v1",
         "kind": "Gateway",
@@ -221,6 +229,44 @@ class CheckRenderTests(unittest.TestCase):
                 ]
         violations = self.check("cert-manager", docs)
         self.assertTrue(violations)
+
+    def gateway_https_listener(self, docs):
+        for doc in docs:
+            if doc["kind"] == "Gateway":
+                for listener in doc["spec"]["listeners"]:
+                    if listener["name"] == "https-443":
+                        return listener
+        self.fail("no Gateway https-443 listener in fixture")
+
+    def test_gateway_https_listener_missing_tls_is_a_violation(self):
+        docs = render_docs("cert-manager")
+        del self.gateway_https_listener(docs)["tls"]
+        violations = self.check("cert-manager", docs)
+        self.assertTrue(violations)
+        self.assertTrue(
+            any("Gateway/" in v and "https-443" in v and "tls" in v
+                for v in violations), violations)
+
+    def test_gateway_https_listener_wrong_cert_ref_is_a_violation(self):
+        docs = render_docs("cert-manager")
+        listener = self.gateway_https_listener(docs)
+        listener["tls"]["certificateRefs"] = [
+            {"group": "", "kind": "Secret", "name": "wrong-secret"},
+        ]
+        violations = self.check("cert-manager", docs)
+        self.assertTrue(violations)
+        self.assertTrue(
+            any("Gateway/" in v and "certificateRefs" in v
+                and "drycc-auto-tls" in v for v in violations), violations)
+
+    def test_gateway_https_listener_wrong_tls_mode_is_a_violation(self):
+        docs = render_docs("cert-manager")
+        self.gateway_https_listener(docs)["tls"]["mode"] = "Passthrough"
+        violations = self.check("cert-manager", docs)
+        self.assertTrue(violations)
+        self.assertTrue(
+            any("Gateway/" in v and "tls.mode" in v for v in violations),
+            violations)
 
 
 class CommandLineTests(unittest.TestCase):

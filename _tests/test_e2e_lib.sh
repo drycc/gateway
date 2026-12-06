@@ -15,10 +15,10 @@
 #     from outside $E2E_TMP is never deleted; E2E_KEEP/E2E_REUSE
 #     suppress the deletions they must suppress; the port-forward process
 #     is killed too.
-#   - setup_kind asserts podman/kind/kubectl/helm, records versions, fails
-#     loudly on a wrong kind version or rootless cgroup v1, selects the
-#     podman provider unless one is inherited, creates or reuses the named
-#     cluster, and waits for node Ready on both paths.
+#   - setup_kind asserts podman/kind/kubectl/helm/curl/python3, records
+#     versions, fails loudly on a wrong kind version or rootless cgroup v1,
+#     selects the podman provider unless one is inherited, creates or reuses
+#     the named cluster, and waits for node Ready on both paths.
 #   - gateway-e2e.sh --list matches the scenario registry for both
 #     PROFILE=core and PROFILE=extended, and unknown scenarios fail.
 #   - install_gateway_crds renders the standard channel, applies
@@ -26,15 +26,17 @@
 #     CRDs present) when the ListenerSet CRD is missing;
 #     install_envoy_gateway uses GatewayNamespace mode with crds disabled.
 #   - envoy_service discovers the data-plane Service by the owning-gateway
-#     label, fails loudly on zero or multiple matches (naming them);
+#     label, fails loudly on zero or multiple matches (naming them) and on a
+#     kubectl failure (with its stderr, never the zero-match message);
 #     port_forward_envoy forwards 18080:80 in the background and waits for
 #     / to respond; restart_port_forward replaces a dead forward;
 #     echo_expected_text reads the -text body from _tests/echo.yaml.
 #   - the tls helpers: install_cert_manager preloads its images and installs
 #     with Gateway API support (honoring CM_CHARTS_URL); install_chart_tls
 #     uses values-tls.yaml; use_test_issuer swaps the ACME Issuer for a
-#     selfSigned one; the Certificate/Secret/ListenerSet/HTTPRoute TLS status
-#     steps; port_forward_envoy_tls forwards 18443:443 and replaces the HTTP
+#     selfSigned one; the Certificate/Secret/Gateway/ListenerSet/HTTPRoute
+#     TLS status steps (including gateway_https_listener_programmed);
+#     port_forward_envoy_tls forwards 18443:443 and replaces the HTTP
 #     forward.
 #   - the upgrade helpers: upgrade_chart helm-upgrades with a given values
 #     file (--wait --timeout 10m); install_echo_backend_2 preloads/applies/
@@ -315,7 +317,7 @@ make_setup_sandbox() {
   mkdir -p "$dir"
   : > "$kind_log"; : > "$kubectl_log"; : > "$podman_log"
   local tool
-  for tool in awk bash cat env grep head mkdir nproc tail; do
+  for tool in awk bash cat curl env grep head mkdir nproc python3 tail; do
     ln -sf "$(command -v "$tool")" "$dir/$tool"
   done
   cat > "$dir/kind" << EOF
@@ -769,6 +771,10 @@ make_routing_sandbox() {
 #!/usr/bin/env bash
 printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
 if [ "\$1" = "-n" ] && [ "\$3" = "get" ] && [ "\$4" = "service" ]; then
+  if [ "\${FAKE_KUBECTL_SERVICE_FAIL:-0}" = "1" ]; then
+    printf 'Unable to connect to the server: dial tcp 127.0.0.1:6443: connect: connection refused\n' >&2
+    exit 1
+  fi
   printf '%s' "\${FAKE_ENVOY_SERVICE_NAMES:-}"
   exit 0
 fi
@@ -800,7 +806,6 @@ envoy_service_single_match_ok() {
   out=$(
     export PATH="$dir"
     export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
-    E2E_NAMESPACE=drycc-gateway
     envoy_service 2> /dev/null
   )
   [ "$out" = "envoy-drycc-gateway-abc" ]
@@ -813,7 +818,6 @@ envoy_service_no_match_fails() {
     export PATH="$dir"
     export FAKE_ENVOY_SERVICE_NAMES=""
     CLUSTER=drycc-gateway-e2e-test
-    E2E_NAMESPACE=drycc-gateway
     envoy_service 2>&1
   )
   status=$?
@@ -828,7 +832,6 @@ envoy_service_multiple_matches_fail_with_names() {
     export PATH="$dir"
     export FAKE_ENVOY_SERVICE_NAMES=$'svc-a\nsvc-b'
     CLUSTER=drycc-gateway-e2e-test
-    E2E_NAMESPACE=drycc-gateway
     envoy_service 2>&1
   )
   status=$?
@@ -838,6 +841,25 @@ envoy_service_multiple_matches_fail_with_names() {
   printf '%s' "$out" | grep -q 'svc-b'
 }
 
+# A real kubectl failure (non-zero exit) must fail with the captured stderr,
+# never collapse into the "no Service matches" message.
+envoy_service_kubectl_failure_fails_with_stderr() {
+  local dir="$TEST_TMP/routing-svc-kubectl-fail" out status
+  make_routing_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_KUBECTL_SERVICE_FAIL=1
+    CLUSTER=drycc-gateway-e2e-test
+    KUBECONFIG="$dir/no-such-kubeconfig"
+    envoy_service 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'kubectl get service failed' || return 1
+  printf '%s' "$out" | grep -q 'connection refused' || return 1
+  ! printf '%s' "$out" | grep -q 'no Envoy data-plane Service'
+}
+
 port_forward_envoy_starts_background_and_waits() {
   local dir="$TEST_TMP/routing-pf-start"
   make_routing_sandbox "$dir"
@@ -845,7 +867,6 @@ port_forward_envoy_starts_background_and_waits() {
     export PATH="$dir"
     export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
     CLUSTER=drycc-gateway-e2e-test
-    E2E_NAMESPACE=drycc-gateway
     port_forward_envoy || exit 1
     [ -n "${PORT_FORWARD_PID:-}" ] || exit 1
     kill -0 "$PORT_FORWARD_PID" 2> /dev/null || exit 1
@@ -865,7 +886,6 @@ restart_port_forward_replaces_dead_forward() {
     export PATH="$dir"
     export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
     CLUSTER=drycc-gateway-e2e-test
-    E2E_NAMESPACE=drycc-gateway
     port_forward_envoy || exit 1
     restart_port_forward || exit 1
     # Right after the restart (before this test kills the replacement), the
@@ -924,6 +944,8 @@ check "envoy_service fails loudly when no Service matches" \
   envoy_service_no_match_fails
 check "envoy_service fails naming every Service when multiple match" \
   envoy_service_multiple_matches_fail_with_names
+check "envoy_service fails with kubectl stderr, not the zero-match message" \
+  envoy_service_kubectl_failure_fails_with_stderr
 check "port_forward_envoy forwards 18080:80 in background and waits for /" \
   port_forward_envoy_starts_background_and_waits
 check "restart_port_forward kills the old forward and starts a new one" \
@@ -989,7 +1011,6 @@ use_test_issuer_replaces_acme_with_selfsigned() {
   (
     export PATH="$dir"
     CLUSTER=drycc-gateway-e2e-test
-    E2E_NAMESPACE=drycc-gateway
     use_test_issuer
   ) > /dev/null 2>&1 || return 1
   grep -q '^kubectl -n drycc-gateway delete issuer drycc-issuer --ignore-not-found$' "$dir/kubectl.log" || return 1
@@ -1018,6 +1039,7 @@ make_tls_status_sandbox() {
 printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
 if [ "\$1" = "-n" ] && [ "\$3" = "get" ]; then
   case "\$4" in
+    gateway) printf '%s' "\${FAKE_GATEWAY_JSON:-}" ;;
     certificate) printf '%s' "\${FAKE_CERT_READY:-True}" ;;
     secret)
       case "\$7" in
@@ -1039,7 +1061,6 @@ certificate_ready_true_and_false() {
   make_tls_status_sandbox "$dir"
   (
     export PATH="$dir"
-    E2E_NAMESPACE=drycc-gateway
     export FAKE_CERT_READY=True
     certificate_ready || exit 1
     export FAKE_CERT_READY=False
@@ -1052,7 +1073,6 @@ tls_secret_present_requires_crt_and_key() {
   make_tls_status_sandbox "$dir"
   (
     export PATH="$dir"
-    E2E_NAMESPACE=drycc-gateway
     export FAKE_TLS_CRT=Y3J0 FAKE_TLS_KEY=a2V5
     tls_secret_present || exit 1
     export FAKE_TLS_CRT=""
@@ -1062,12 +1082,37 @@ tls_secret_present_requires_crt_and_key() {
   )
 }
 
+# gateway_https_listener_programmed locks the chart fix: the Gateway-level
+# https-443 listener must be Programmed=True (and Accepted=True when that
+# condition is present). Programmed=False is the Invalid-listener regression.
+gateway_https_listener_programmed_true_and_false() {
+  local dir="$TEST_TMP/tls-gw-https-programmed"
+  make_tls_status_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_GATEWAY_JSON='{"status":{"listeners":[{"name":"http-80","conditions":[{"type":"Programmed","status":"True"}]},{"name":"https-443","conditions":[{"type":"Accepted","status":"True"},{"type":"Programmed","status":"True"}]}]}}'
+    gateway_https_listener_programmed || exit 1
+    # Programmed=False: the per-listener Invalid regression.
+    export FAKE_GATEWAY_JSON='{"status":{"listeners":[{"name":"https-443","conditions":[{"type":"Accepted","status":"True"},{"type":"Programmed","status":"False"}]}]}}'
+    ! gateway_https_listener_programmed || exit 1
+    # Accepted=False present alongside Programmed=True.
+    export FAKE_GATEWAY_JSON='{"status":{"listeners":[{"name":"https-443","conditions":[{"type":"Accepted","status":"False"},{"type":"Programmed","status":"True"}]}]}}'
+    ! gateway_https_listener_programmed || exit 1
+    # Accepted condition absent: Programmed=True alone suffices.
+    export FAKE_GATEWAY_JSON='{"status":{"listeners":[{"name":"https-443","conditions":[{"type":"Programmed","status":"True"}]}]}}'
+    gateway_https_listener_programmed || exit 1
+    # No https-443 listener in the Gateway status at all.
+    export FAKE_GATEWAY_JSON='{"status":{"listeners":[{"name":"http-80","conditions":[{"type":"Programmed","status":"True"}]}]}}'
+    ! gateway_https_listener_programmed
+  ) || return 1
+  grep -q 'get gateway drycc-gateway -o json' "$dir/kubectl.log"
+}
+
 listenerset_https_listener_programmed_true_and_false() {
   local dir="$TEST_TMP/tls-ls-programmed"
   make_tls_status_sandbox "$dir"
   (
     export PATH="$dir"
-    E2E_NAMESPACE=drycc-gateway
     export FAKE_LISTENERSET_JSON='{"status":{"conditions":[{"type":"Accepted","status":"True"}],"listeners":[{"name":"https-443-e2e-echo","attachedRoutes":1,"conditions":[{"type":"Programmed","status":"True"}]}]}}'
     listenerset_https_listener_programmed || exit 1
     # Not programmed.
@@ -1087,7 +1132,6 @@ httproute_https_parent_ready_true_and_false() {
   make_tls_status_sandbox "$dir"
   (
     export PATH="$dir"
-    E2E_NAMESPACE=drycc-gateway
     export FAKE_HTTPROUTE_JSON='{"status":{"parents":[{"parentRef":{"sectionName":"https-443-e2e-echo"},"conditions":[{"type":"Accepted","status":"True"},{"type":"ResolvedRefs","status":"True"}]}]}}'
     httproute_https_parent_ready || exit 1
     # Only the http parent is present.
@@ -1106,7 +1150,6 @@ port_forward_envoy_tls_starts_background_and_waits() {
     export PATH="$dir"
     export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
     CLUSTER=drycc-gateway-e2e-test
-    E2E_NAMESPACE=drycc-gateway
     port_forward_envoy_tls || exit 1
     [ -n "${PORT_FORWARD_PID:-}" ] || exit 1
     kill -0 "$PORT_FORWARD_PID" 2> /dev/null || exit 1
@@ -1125,7 +1168,6 @@ port_forward_envoy_tls_replaces_http_forward() {
     export PATH="$dir"
     export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
     CLUSTER=drycc-gateway-e2e-test
-    E2E_NAMESPACE=drycc-gateway
     port_forward_envoy || exit 1
     port_forward_envoy_tls || exit 1
     wc -l < "$dir/pf-killed.log" > "$dir/killed-after-tls"
@@ -1150,6 +1192,8 @@ check "certificate_ready reflects the Ready condition" \
   certificate_ready_true_and_false
 check "tls_secret_present requires both tls.crt and tls.key" \
   tls_secret_present_requires_crt_and_key
+check "gateway_https_listener_programmed requires the Gateway https-443 listener Programmed" \
+  gateway_https_listener_programmed_true_and_false
 check "listenerset_https_listener_programmed requires Programmed and attached routes" \
   listenerset_https_listener_programmed_true_and_false
 check "httproute_https_parent_ready requires the https parent Accepted/ResolvedRefs" \
@@ -1277,7 +1321,6 @@ httproute_parents_ready_parameterized() {
   make_upgrade_status_sandbox "$dir"
   (
     export PATH="$dir"
-    E2E_NAMESPACE=drycc-gateway
     export FAKE_HTTPROUTE_JSON='{"status":{"parents":[{"parentRef":{"sectionName":"http-80-e2e-echo-2"},"conditions":[{"type":"Accepted","status":"True"},{"type":"ResolvedRefs","status":"True"}]}]}}'
     httproute_parents_ready e2e-echo-2 || exit 1
     export FAKE_HTTPROUTE_JSON='{"status":{"parents":[{"parentRef":{"sectionName":"http-80-e2e-echo-2"},"conditions":[{"type":"Accepted","status":"False"},{"type":"ResolvedRefs","status":"True"}]}]}}'
@@ -1295,7 +1338,6 @@ httproute_absent_notfound_vs_present_vs_error() {
   make_upgrade_status_sandbox "$dir"
   (
     export PATH="$dir"
-    E2E_NAMESPACE=drycc-gateway
     export FAKE_HTTPROUTE_EXISTS=0
     httproute_absent e2e-echo-2 || exit 1
     export FAKE_HTTPROUTE_EXISTS=1
@@ -1312,7 +1354,6 @@ httproute_owned_by_release_checks_label() {
   make_upgrade_status_sandbox "$dir"
   (
     export PATH="$dir"
-    E2E_NAMESPACE=drycc-gateway
     export FAKE_RELEASE_LABEL=gateway
     httproute_owned_by_release e2e-echo || exit 1
     export FAKE_RELEASE_LABEL=other
@@ -1325,7 +1366,6 @@ gateway_accepted_programmed_true_and_false() {
   make_upgrade_status_sandbox "$dir"
   (
     export PATH="$dir"
-    E2E_NAMESPACE=drycc-gateway
     export FAKE_GW_ACCEPTED=True FAKE_GW_PROGRAMMED=True
     gateway_accepted_programmed || exit 1
     export FAKE_GW_PROGRAMMED=False
@@ -1343,13 +1383,11 @@ wait_gateway_programmed_success_and_failure() {
   make_upgrade_status_sandbox "$dir"
   (
     export PATH="$dir"
-    E2E_NAMESPACE=drycc-gateway
     export FAKE_GW_ACCEPTED=True FAKE_GW_PROGRAMMED=True
     wait_gateway_programmed "after add "
   ) > /dev/null 2>&1 || return 1
   (
     export PATH="$dir"
-    E2E_NAMESPACE=drycc-gateway
     CLUSTER=drycc-gateway-e2e-test
     KUBECONFIG="$dir/no-such-kubeconfig"
     export FAKE_GW_ACCEPTED=True FAKE_GW_PROGRAMMED=False

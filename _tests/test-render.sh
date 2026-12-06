@@ -4,6 +4,14 @@
 # under ${TMPDIR:-/tmp} (never the host user site) and removed on exit.
 set -euo pipefail
 
+# Hard prerequisite: the gate installs pinned PyYAML into a throwaway venv.
+# Fail clearly on hosts without the venv module (e.g. Debian without
+# python3-venv) instead of deep inside venv creation.
+if ! python3 -m venv --help > /dev/null 2>&1; then
+  echo "FAIL: python3 venv module is required for the render gate" >&2
+  exit 1
+fi
+
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/gateway-render.XXXXXX")"
 cleanup() { rm -rf "$work_dir"; }

@@ -111,7 +111,8 @@ Add a PR-facing pipeline with a `test` step:
   - every `kind: *Route` has `apiVersion: gateway.networking.k8s.io/v1`;
   - `Gateway/drycc-gateway` exists with `gatewayClassName: eg`,
     `allowedListeners.namespaces.from: All`, an `http-80` listener, and an
-    `https-443` listener only when cert-manager is enabled;
+    `https-443` listener only when cert-manager is enabled, carrying
+    `tls.mode: Terminate` and a `drycc-auto-tls` certificateRef;
   - `ListenerSet/drycc-listenerset` has a `parentRef` to `drycc-gateway` and a
     listener per HTTP app;
   - `HTTPRoute` objects point at the `ListenerSet` with the expected
@@ -210,8 +211,9 @@ scenario substitutes.
      `certificateRefs`, and the HTTPS listener remain the chart's own
      objects.
    - Assert `Certificate/drycc-auto-tls` becomes `Ready`, the
-     `drycc-auto-tls` Secret exists, and the ListenerSet HTTPS listener is
-     Programmed with attached routes.
+     `drycc-auto-tls` Secret exists, the Gateway-level `https-443` listener
+     is Programmed, and the ListenerSet HTTPS listener is Programmed with
+     attached routes.
    - Port-forward the Envoy Service and assert `curl -k` with
      `Host: echo.example.test` succeeds over TLS.
 
@@ -239,7 +241,10 @@ scenario substitutes.
   a same-name `selfSigned` Issuer for the test cluster only; the chart's
   production defaults are unchanged. The issuance and HTTPS assertions still
   target the chart's own Certificate, Secret, ListenerSet listener, and live
-  traffic — only the Issuer is substituted.
+  traffic — only the Issuer is substituted. The suite also asserts the
+  Gateway-level `https-443` listener is Programmed: the chart gives it the
+  same `drycc-auto-tls` certificateRef as the ListenerSet listener, so an
+  HTTPS listener without TLS can never regress unnoticed.
 
 ### 8.6 Diagnostics and cleanup
 
@@ -283,8 +288,8 @@ These are my calls, open to correction:
 - TLS issuance is tested by replacing the ACME Issuer with a test-only
   self-signed Issuer; the chart's Certificate, listeners, and secret wiring
   stay under test.
-- TCP is optional extended coverage; UDP is not claimed without a stable
-  backend.
+- TCP was considered but not implemented; UDP is not claimed without a
+  stable backend.
 - Publication depends on the static gate and E2E.
 
 ## 10. Left to the builder
@@ -292,7 +297,8 @@ These are my calls, open to correction:
 - Pin the kind node image, echo backend image, Envoy Gateway version, Gateway
   API CRD version, and cert-manager version.
 - Decide the exact Envoy data-plane Service discovery label and port.
-- Decide whether `cross-namespace` and `tcp` are core or extended.
+- `cross-namespace` and `tcp` were considered but not implemented; neither
+  is part of the core or extended profiles.
 - Decide runner timeout, artifact retention, and whether core runs on every PR
   given the shared `type: e2e` agent.
 - Decide whether to add `values.schema.json` for the chart.
@@ -315,25 +321,30 @@ These are my calls, open to correction:
 - **Kubeconform schema drift:** external CRD schemas are versioned with Envoy
   Gateway and Gateway API; treat missing schemas as non-fatal and rely on
   server-side apply in the E2E.
-- **Gateway-level HTTPS listener is Invalid (known product observation,
-  verified live 2026-12-06):** the chart's Gateway-level `https-443` listener
-  has no `certificateRefs`, so Envoy Gateway marks that listener
-  `Programmed=False` with reason `Invalid` ("Listener must have TLS set when
-  protocol is HTTPS."), and the Gateway's `Accepted=True` condition carries
-  reason `ListenersNotValid` ("Listeners not valid: https-443") while the
-  Gateway overall stays `Programmed=True`. The ListenerSet's
-  `https-443-<app>` listener carries the `drycc-auto-tls` certificateRef and
-  is the listener that actually serves TLS (Programmed, routes attached,
-  live HTTPS verified). The e2e asserts this serving path — the ListenerSet
-  listener, the route's HTTPS parent, and real HTTPS traffic — not the
-  Gateway-level listener's condition. Cleaning up the redundant
-  Gateway-level HTTPS listener is a product decision outside this suite.
+- **Gateway-level HTTPS listener was Invalid (fixed):** the chart's
+  Gateway-level `https-443` listener previously rendered without a `tls`
+  block, so Envoy Gateway marked that listener `Programmed=False` with
+  reason `Invalid` ("Listener must have TLS set when protocol is HTTPS.")
+  and the Gateway's `Accepted=True` condition carried reason
+  `ListenersNotValid`, while the ListenerSet's `https-443-<app>` listener
+  served TLS. The chart now gives the Gateway-level listener the same
+  `drycc-auto-tls` certificateRef (`tls.mode: Terminate`) as the ListenerSet
+  listener. The render gate asserts that wiring in cert-manager mode, and
+  the e2e `tls` scenario asserts the Gateway-level `https-443` listener is
+  Programmed (and Accepted when that condition is present), alongside the
+  existing ListenerSet HTTPS listener, route HTTPS parent, and live HTTPS
+  traffic assertions.
 
 ## 12. Rollout
 
+The implemented scenario order is
+`install → programming → http-routing → upgrade → tls` (upgrade before tls
+so the cert-manager-off chart upgrades never revert the test-only Issuer).
+
 1. Static render gate and PR pipeline.
-2. E2E harness, Envoy Gateway install, chart install, core status assertions.
-3. Real HTTP routing and negative host.
-4. TLS with the test-only issuer, HTTPS, and certificate readiness.
-5. Upgrade/idempotency and optional TCP.
+2. E2E harness, Envoy Gateway install, chart install, core status assertions
+   (`install`, `programming`).
+3. Real HTTP routing and negative host (`http-routing`).
+4. Upgrade/idempotency (`upgrade`); TCP was considered but not implemented.
+5. TLS with the test-only issuer, HTTPS, and certificate readiness (`tls`).
 6. E2E CI, publication gating, evidence record, and design status.

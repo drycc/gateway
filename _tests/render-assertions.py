@@ -66,10 +66,25 @@ def _check_gateway(mode, docs, violations):
     listeners = _listeners(gateway)
     if "http-80" not in listeners:
         violations.append("Gateway/%s: missing http-80 listener" % GATEWAY_NAME)
-    if mode == "cert-manager" and "https-443" not in listeners:
-        violations.append(
-            "Gateway/%s: missing https-443 listener in cert-manager mode"
-            % GATEWAY_NAME)
+    if mode == "cert-manager":
+        if "https-443" not in listeners:
+            violations.append(
+                "Gateway/%s: missing https-443 listener in cert-manager mode"
+                % GATEWAY_NAME)
+        else:
+            # An HTTPS listener without TLS is marked Invalid per-listener by
+            # Envoy Gateway; it must carry the same certificate as the
+            # ListenerSet's HTTPS listener.
+            tls = listeners["https-443"].get("tls") or {}
+            if tls.get("mode") != "Terminate":
+                violations.append(
+                    "Gateway/%s: https-443 tls.mode must be 'Terminate', got %r"
+                    % (GATEWAY_NAME, tls.get("mode")))
+            refs = tls.get("certificateRefs") or []
+            if not any(ref.get("name") == CERTIFICATE_NAME for ref in refs):
+                violations.append(
+                    "Gateway/%s: https-443 tls.certificateRefs must reference %s"
+                    % (GATEWAY_NAME, CERTIFICATE_NAME))
     if mode == "default" and "https-443" in listeners:
         violations.append(
             "Gateway/%s: https-443 listener must not render in default mode"

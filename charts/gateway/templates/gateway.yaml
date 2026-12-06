@@ -35,4 +35,10 @@ spec:
     allowedRoutes:
       namespaces:
         from: All
+    tls:
+      mode: Terminate
+      certificateRefs:
+      - group: ""
+        kind: Secret
+        name: drycc-auto-tls
   {{- end }}
