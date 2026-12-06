@@ -17,11 +17,10 @@ for two values sets and asserts the Gateway API wiring with
 
 ### Python dependency
 
-The assertions require PyYAML, pinned to **pyyaml==6.0.2**. The test
-runner first checks that `python3 -m venv` works and fails clearly when the
-venv module is missing, then creates a temporary virtualenv under
-`${TMPDIR:-/tmp}`, installs the pinned version there (PyPI egress required),
-and removes it on exit. Nothing is installed into the host user site.
+The assertions are **standard library only** and require only `python3` and
+`helm` on the runner. They do not use PyYAML, a virtualenv, pip, or PyPI
+egress: Helm's output for this chart is a small, regular YAML subset, and
+`render-assertions.py` splits documents and inspects indentation-aware blocks.
 
 ### Running
 
@@ -30,7 +29,7 @@ make test-render          # unit tests + lint + both render modes
 _tests/test-render.sh     # same, without make
 ```
 
-The unit tests alone (any Python with PyYAML available):
+The unit tests alone (standard library only):
 
 ```bash
 python3 -m unittest _tests/test_render_assertions.py -v
@@ -184,10 +183,12 @@ and the chart's `Certificate`/`Issuer` need cert-manager's CRDs.
 
 ### Prerequisites
 
-- `podman`, `kind` (pinned **v0.32.0**, override with `KIND_VERSION`),
-  `kubectl`, `helm` v4, `python3`, and `curl` on `PATH`. `setup_kind`
-  records the tool versions and fails loudly when a pin is not met or a
-  required command is missing.
+- `podman`, `kind`, `kubectl`, `helm`, `python3`, and `curl` on `PATH`.
+  The host kind is authoritative (Controller/Database convention): any valid
+  version is used as-is and recorded, not pinned. Helm v3 and v4 both run the
+  chart commands; the CI e2e agent currently provides helm v3.22.1.
+  `setup_kind` records the tool versions and fails loudly when a required
+  command is missing or helm is not v3/v4.
 - The chart release and the echo backends always install into the fixed
   namespace `drycc-gateway`: the `_tests` manifests hardcode it and the
   chart routes use namespace-local `backendRefs`. There is no namespace
@@ -308,10 +309,9 @@ E2E run therefore blocks the chart from being pushed, on `push` and on `tag`.
 The CI agents have hard prerequisites; the pipelines assume provisioned
 runners and never create or configure one:
 
-- The `type: exec` agent (render gate, chart publication) needs `python3`
-  with the `venv` module and PyPI egress: `test-render.sh` installs pinned
-  PyYAML into a throwaway venv and fails clearly when `python3 -m venv` is
-  unavailable.
+- The `type: exec` agent (render gate, chart publication) needs `python3` and
+  `helm`. The render gate is standard library only: no venv, pip, or PyPI
+  egress is required.
 - The `type: e2e` agent needs `podman`, `kind`, `kubectl`, `helm`,
   `python3`, `curl`, and nested-container support (kind nodes run inside
   the agent). Extended runs need more CPU and memory than the core profile.

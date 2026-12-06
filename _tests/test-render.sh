@@ -1,28 +1,23 @@
 #!/usr/bin/env bash
-# Static render gate: helm lint and helm template both values sets and
-# assert the Gateway API wiring. PyYAML is installed into a throwaway venv
-# under ${TMPDIR:-/tmp} (never the host user site) and removed on exit.
+# Static render gate: helm lint and helm template both values sets and assert
+# the Gateway API wiring. Standard library only: no venv, pip, or PyPI access
+# is required on the exec agent.
 set -euo pipefail
 
-# Hard prerequisite: the gate installs pinned PyYAML into a throwaway venv.
-# Fail clearly on hosts without the venv module (e.g. Debian without
-# python3-venv) instead of deep inside venv creation.
-if ! python3 -m venv --help > /dev/null 2>&1; then
-  echo "FAIL: python3 venv module is required for the render gate" >&2
-  exit 1
-fi
+for cmd in python3 helm; do
+  if ! command -v "$cmd" > /dev/null 2>&1; then
+    echo "FAIL: required command not found: $cmd" >&2
+    exit 1
+  fi
+done
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 work_dir="$(mktemp -d "${TMPDIR:-/tmp}/gateway-render.XXXXXX")"
 cleanup() { rm -rf "$work_dir"; }
 trap cleanup EXIT
 
-python3 -m venv "$work_dir/venv"
-"$work_dir/venv/bin/pip" install --quiet --disable-pip-version-check "pyyaml==6.0.2"
-venv_python="$work_dir/venv/bin/python"
-
 cd "$repo_root"
-"$venv_python" -m unittest _tests/test_render_assertions.py -v
+python3 -m unittest _tests/test_render_assertions.py -v
 
 for mode in default cert-manager; do
   values="_tests/render-values.yaml"
@@ -32,7 +27,7 @@ for mode in default cert-manager; do
   helm lint charts/gateway -f "$values"
   rendered="$work_dir/rendered-$mode.yaml"
   helm template drycc-gateway charts/gateway -f "$values" > "$rendered"
-  "$venv_python" _tests/render-assertions.py --mode "$mode" "$rendered"
+  python3 _tests/render-assertions.py --mode "$mode" "$rendered"
   echo "render assertions passed: $mode"
 done
 

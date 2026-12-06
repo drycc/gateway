@@ -16,7 +16,7 @@
 #     suppress the deletions they must suppress; the port-forward process
 #     is killed too.
 #   - setup_kind asserts podman/kind/kubectl/helm/curl/python3, records
-#     versions, fails loudly on a wrong kind version or rootless cgroup v1,
+#     versions, accepts the host kind/helm versions, rejects rootless cgroup v1,
 #     selects the podman provider unless one is inherited, creates or reuses
 #     the named cluster, and waits for node Ready on both paths.
 #   - gateway-e2e.sh --list matches the scenario registry for both
@@ -451,22 +451,39 @@ setup_kind_reuse_waits_ready() {
   grep -q '^kubectl wait --for=condition=Ready nodes --all --timeout=180s$' "$kubectl_log"
 }
 
-setup_kind_fails_on_wrong_kind_version() {
-  local dir="$TEST_TMP/setup-badkind" out status
-  make_setup_sandbox "$dir" "$TEST_TMP/setup-badkind-kind.log" \
-    "$TEST_TMP/setup-badkind-kubectl.log" "$TEST_TMP/setup-badkind-podman.log"
+setup_kind_accepts_host_kind_version() {
+  local dir="$TEST_TMP/setup-hostkind" out status
+  make_setup_sandbox "$dir" "$TEST_TMP/setup-hostkind-kind.log" \
+    "$TEST_TMP/setup-hostkind-kubectl.log" "$TEST_TMP/setup-hostkind-podman.log"
   out=$(
     export PATH="$dir"
-    export FAKE_KIND_VERSION=v0.30.0
-    CLUSTER=drycc-gateway-e2e-badkind
-    KUBECONFIG="$E2E_TMP/kubeconfig-badkind"
+    export FAKE_KIND_VERSION=v0.33.0
+    CLUSTER=drycc-gateway-e2e-hostkind
+    KUBECONFIG="$E2E_TMP/kubeconfig-hostkind"
     E2E_REUSE=0
     setup_kind 2>&1
   )
   status=$?
-  [ "$status" -ne 0 ] || return 1
-  printf '%s' "$out" | grep -q 'kind v0.32.0 required' || return 1
-  ! grep -q 'create cluster' "$TEST_TMP/setup-badkind-kind.log"
+  [ "$status" -eq 0 ] || return 1
+  printf '%s' "$out" | grep -q 'kind=v0.33.0' || return 1
+  grep -q 'create cluster' "$TEST_TMP/setup-hostkind-kind.log"
+}
+
+setup_kind_accepts_helm_v3() {
+  local dir="$TEST_TMP/setup-helmv3" out status
+  make_setup_sandbox "$dir" "$TEST_TMP/setup-helmv3-kind.log" \
+    "$TEST_TMP/setup-helmv3-kubectl.log" "$TEST_TMP/setup-helmv3-podman.log"
+  out=$(
+    export PATH="$dir"
+    export FAKE_HELM_VERSION=v3.22.1+gd6c1a0e
+    CLUSTER=drycc-gateway-e2e-helmv3
+    KUBECONFIG="$E2E_TMP/kubeconfig-helmv3"
+    E2E_REUSE=0
+    setup_kind 2>&1
+  )
+  status=$?
+  [ "$status" -eq 0 ] || return 1
+  printf '%s' "$out" | grep -q 'helm=v3.22.1' || return 1
 }
 
 setup_kind_fails_on_rootless_cgroup_v1() {
@@ -563,8 +580,10 @@ check "setup_kind keeps an inherited provider when Docker is present" \
   setup_kind_keeps_existing_provider_with_docker
 check "setup_kind selects podman even when Docker is present" \
   setup_kind_selects_podman_even_with_docker
-check "setup_kind fails loudly on a wrong kind version" \
-  setup_kind_fails_on_wrong_kind_version
+check "setup_kind accepts a host kind version and records it" \
+  setup_kind_accepts_host_kind_version
+check "setup_kind accepts helm v3 as well as v4" \
+  setup_kind_accepts_helm_v3
 check "setup_kind fails loudly on rootless podman with cgroup v1" \
   setup_kind_fails_on_rootless_cgroup_v1
 check "setup_kind allows rootful podman with cgroup v1" \

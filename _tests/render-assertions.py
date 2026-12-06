@@ -3,17 +3,18 @@
 
 Usage: render-assertions.py --mode default|cert-manager <rendered.yaml>
 
-Parses every YAML document of a `helm template` render and checks the
-Gateway API wiring the e2e design depends on. Prints one violation per
-line and exits 1 if any assertion fails; exits 0 otherwise.
+Standard library only. The CI exec agent has python3 but no venv/ensurepip or
+PyPI access, so this gate must not depend on PyYAML. Helm's output for this
+chart is a small, regular YAML subset (maps, lists, scalars); the assertions
+split documents and inspect indentation-aware blocks instead of running a full
+parser.
 
-Requires PyYAML (pinned to pyyaml==6.0.2; see _tests/README.md).
+Prints one violation per line and exits 1 if any; exits 0 otherwise.
 """
 
 import argparse
+import re
 import sys
-
-import yaml
 
 GATEWAY_GROUP = "gateway.networking.k8s.io"
 ROUTE_API_VERSION = "gateway.networking.k8s.io/v1"
@@ -27,11 +28,113 @@ TCP_APP = "e2e-tcp"
 TCP_SECTION = "tcp-9000"
 
 
+def _indent(line):
+    return len(line) - len(line.lstrip(" "))
+
+
+def _documents(text):
+    return [chunk for chunk in re.split(r"(?m)^---\s*$", text)
+            if chunk.strip()]
+
+
+def _top(doc, key):
+    match = re.search(r"(?m)^%s:\s*(\S+)\s*$" % re.escape(key), doc)
+    if match is None:
+        return None
+    return match.group(1).strip("\"'")
+
+
+def _field(text, key):
+    if text is None:
+        return None
+    match = re.search(r"(?m)^\s*(?:-\s*)?%s:\s*(\S+)\s*$" % re.escape(key),
+                      text)
+    if match is None:
+        return None
+    return match.group(1).strip("\"'")
+
+
+def _metadata_name(doc):
+    match = re.search(r"(?ms)^metadata:\s*\n(.*?)(?=^\S|\Z)", doc)
+    if match is None:
+        return None
+    inner = re.search(r"(?m)^  name:\s*(\S+)\s*$", match.group(1))
+    if inner is None:
+        return None
+    return inner.group(1).strip("\"'")
+
+
+def _block(doc, header, indent):
+    """Return the indented lines under a mapping key, or None."""
+    lines = doc.splitlines()
+    for index, line in enumerate(lines):
+        if _indent(line) != indent or not re.match(header, line):
+            continue
+        collected = []
+        for following in lines[index + 1:]:
+            if not following.strip():
+                collected.append(following)
+                continue
+            if _indent(following) <= indent:
+                break
+            collected.append(following)
+        return "\n".join(collected)
+    return None
+
+
+def _list_block(doc, header, indent):
+    """Return a list block under a mapping key, including the list markers."""
+    lines = doc.splitlines()
+    for index, line in enumerate(lines):
+        if _indent(line) != indent or not re.match(header, line):
+            continue
+        collected = []
+        for following in lines[index + 1:]:
+            if not following.strip():
+                collected.append(following)
+                continue
+            if _indent(following) < indent:
+                break
+            if (_indent(following) == indent
+                    and not following.lstrip().startswith("- ")):
+                break
+            collected.append(following)
+        return "\n".join(collected)
+    return None
+
+
+def _items(block, indent):
+    items = []
+    current = None
+    if block is None:
+        return items
+    for line in block.splitlines():
+        if not line.strip():
+            if current is not None:
+                current.append(line)
+            continue
+        if _indent(line) == indent and line.lstrip().startswith("- "):
+            if current is not None:
+                items.append("\n".join(current))
+            current = [line]
+        elif current is not None:
+            current.append(line)
+    if current is not None:
+        items.append("\n".join(current))
+    return items
+
+
+def _item_name(item):
+    match = re.match(r"^\s*-\s*name:\s*(\S+)", item)
+    if match is None:
+        return None
+    return match.group(1).strip("\"'")
+
+
 def _select(docs, kind, name=None):
     return [doc for doc in docs
-            if doc.get("kind") == kind
-            and (name is None
-                 or (doc.get("metadata") or {}).get("name") == name)]
+            if _top(doc, "kind") == kind
+            and (name is None or _metadata_name(doc) == name)]
 
 
 def _one(docs, kind, name, violations):
@@ -44,26 +147,35 @@ def _one(docs, kind, name, violations):
     return found[0]
 
 
-def _listeners(doc):
-    return {listener.get("name"): listener
-            for listener in (doc.get("spec") or {}).get("listeners") or []}
+def _listener_map(doc, violations, label):
+    block = _list_block(doc, r"^  listeners:", 2)
+    if block is None:
+        violations.append("%s: missing listeners" % label)
+        return {}
+    listeners = {}
+    for item in _items(block, 2):
+        name = _item_name(item)
+        if name is None:
+            violations.append("%s: listener without a name" % label)
+            continue
+        listeners[name] = item
+    return listeners
 
 
 def _check_gateway(mode, docs, violations):
     gateway = _one(docs, "Gateway", GATEWAY_NAME, violations)
     if gateway is None:
         return
-    spec = gateway.get("spec") or {}
-    if spec.get("gatewayClassName") != "eg":
+    if _field(gateway, "gatewayClassName") != "eg":
         violations.append(
             "Gateway/%s: gatewayClassName must be 'eg', got %r"
-            % (GATEWAY_NAME, spec.get("gatewayClassName")))
-    allowed = ((spec.get("allowedListeners") or {}).get("namespaces") or {})
-    if allowed.get("from") != "All":
+            % (GATEWAY_NAME, _field(gateway, "gatewayClassName")))
+    allowed = _block(gateway, r"^  allowedListeners:", 2)
+    if _field(allowed, "from") != "All":
         violations.append(
             "Gateway/%s: allowedListeners.namespaces.from must be 'All', got %r"
-            % (GATEWAY_NAME, allowed.get("from")))
-    listeners = _listeners(gateway)
+            % (GATEWAY_NAME, _field(allowed, "from")))
+    listeners = _listener_map(gateway, violations, "Gateway/%s" % GATEWAY_NAME)
     if "http-80" not in listeners:
         violations.append("Gateway/%s: missing http-80 listener" % GATEWAY_NAME)
     if mode == "cert-manager":
@@ -72,16 +184,19 @@ def _check_gateway(mode, docs, violations):
                 "Gateway/%s: missing https-443 listener in cert-manager mode"
                 % GATEWAY_NAME)
         else:
+            item = listeners["https-443"]
+            if _field(item, "protocol") != "HTTPS":
+                violations.append(
+                    "Gateway/%s: https-443 protocol must be 'HTTPS'" % GATEWAY_NAME)
             # An HTTPS listener without TLS is marked Invalid per-listener by
             # Envoy Gateway; it must carry the same certificate as the
             # ListenerSet's HTTPS listener.
-            tls = listeners["https-443"].get("tls") or {}
-            if tls.get("mode") != "Terminate":
+            if _field(item, "mode") != "Terminate":
                 violations.append(
                     "Gateway/%s: https-443 tls.mode must be 'Terminate', got %r"
-                    % (GATEWAY_NAME, tls.get("mode")))
-            refs = tls.get("certificateRefs") or []
-            if not any(ref.get("name") == CERTIFICATE_NAME for ref in refs):
+                    % (GATEWAY_NAME, _field(item, "mode")))
+            if not re.search(r"(?m)^\s*name:\s*%s\s*$" % re.escape(CERTIFICATE_NAME),
+                             item):
                 violations.append(
                     "Gateway/%s: https-443 tls.certificateRefs must reference %s"
                     % (GATEWAY_NAME, CERTIFICATE_NAME))
@@ -95,15 +210,15 @@ def _check_listenerset(mode, docs, violations):
     listenerset = _one(docs, "ListenerSet", LISTENERSET_NAME, violations)
     if listenerset is None:
         return
-    spec = listenerset.get("spec") or {}
-    parent = spec.get("parentRef") or {}
-    if (parent.get("group") != GATEWAY_GROUP
-            or parent.get("kind") != "Gateway"
-            or parent.get("name") != GATEWAY_NAME):
+    parent = _block(listenerset, r"^  parentRef:", 2)
+    if (_field(parent, "group") != GATEWAY_GROUP
+            or _field(parent, "kind") != "Gateway"
+            or _field(parent, "name") != GATEWAY_NAME):
         violations.append(
-            "ListenerSet/%s: parentRef must target Gateway/%s in group %s, got %r"
-            % (LISTENERSET_NAME, GATEWAY_NAME, GATEWAY_GROUP, parent))
-    listeners = _listeners(listenerset)
+            "ListenerSet/%s: parentRef must target Gateway/%s in group %s"
+            % (LISTENERSET_NAME, GATEWAY_NAME, GATEWAY_GROUP))
+    listeners = _listener_map(listenerset, violations,
+                              "ListenerSet/%s" % LISTENERSET_NAME)
     http_name = "http-80-%s" % HTTP_APP
     https_name = "https-443-%s" % HTTP_APP
     if http_name not in listeners:
@@ -115,9 +230,13 @@ def _check_listenerset(mode, docs, violations):
                 "ListenerSet/%s: missing %s listener in cert-manager mode"
                 % (LISTENERSET_NAME, https_name))
         else:
-            tls = listeners[https_name].get("tls") or {}
-            refs = tls.get("certificateRefs") or []
-            if not any(ref.get("name") == CERTIFICATE_NAME for ref in refs):
+            item = listeners[https_name]
+            if _field(item, "mode") != "Terminate":
+                violations.append(
+                    "ListenerSet/%s: %s tls.mode must be 'Terminate'"
+                    % (LISTENERSET_NAME, https_name))
+            if not re.search(r"(?m)^\s*name:\s*%s\s*$" % re.escape(CERTIFICATE_NAME),
+                             item):
                 violations.append(
                     "ListenerSet/%s: %s tls.certificateRefs must reference %s"
                     % (LISTENERSET_NAME, https_name, CERTIFICATE_NAME))
@@ -129,19 +248,20 @@ def _check_listenerset(mode, docs, violations):
 
 def _check_parent_refs(route, expected_kind, expected_name, sections, label,
                        violations):
-    parents = (route.get("spec") or {}).get("parentRefs") or []
-    if not parents:
+    block = _list_block(route, r"^  parentRefs:", 2)
+    items = _items(block, 2)
+    if not items:
         violations.append("%s: missing parentRefs" % label)
         return
     found_sections = set()
-    for parent in parents:
-        if (parent.get("group") != GATEWAY_GROUP
-                or parent.get("kind") != expected_kind
-                or parent.get("name") != expected_name):
+    for item in items:
+        if (_field(item, "group") != GATEWAY_GROUP
+                or _field(item, "kind") != expected_kind
+                or _field(item, "name") != expected_name):
             violations.append(
-                "%s: parentRef must target %s/%s in group %s, got %r"
-                % (label, expected_kind, expected_name, GATEWAY_GROUP, parent))
-        section = parent.get("sectionName")
+                "%s: parentRef must target %s/%s in group %s"
+                % (label, expected_kind, expected_name, GATEWAY_GROUP))
+        section = _field(item, "sectionName")
         found_sections.add(section)
         if section not in sections:
             violations.append(
@@ -167,47 +287,59 @@ def _check_routes(mode, docs, violations):
                            "TCPRoute/%s" % TCP_APP, violations)
 
 
+def _hostnames(docs):
+    names = set()
+    for route in _select(docs, "HTTPRoute"):
+        block = _list_block(route, r"^  hostnames:", 2)
+        for item in _items(block, 2):
+            value = re.sub(r"^\s*-\s*", "", item.splitlines()[0]).strip("\"'")
+            if value:
+                names.add(value)
+    return names
+
+
 def _check_cert_manager(mode, docs, violations):
     if mode == "default":
         for doc in docs:
-            if doc.get("kind") in ("Certificate", "Issuer"):
+            kind = _top(doc, "kind")
+            if kind in ("Certificate", "Issuer"):
                 violations.append(
                     "%s/%s: must not render in default mode"
-                    % (doc.get("kind"),
-                       (doc.get("metadata") or {}).get("name")))
+                    % (kind, _metadata_name(doc)))
         return
     certificate = _one(docs, "Certificate", CERTIFICATE_NAME, violations)
     if certificate is not None:
-        spec = certificate.get("spec") or {}
-        dns_names = spec.get("dnsNames") or []
-        hostnames = {HTTP_HOSTNAME}
-        for route in _select(docs, "HTTPRoute"):
-            hostnames.update((route.get("spec") or {}).get("hostnames") or [])
-        for hostname in sorted(hostnames):
+        dns_block = _list_block(certificate, r"^  dnsNames:", 2)
+        dns_names = set()
+        for item in _items(dns_block, 2):
+            value = re.sub(r"^\s*-\s*", "", item.splitlines()[0]).strip("\"'")
+            if value:
+                dns_names.add(value)
+        for hostname in sorted(_hostnames(docs) | {HTTP_HOSTNAME}):
             if hostname not in dns_names:
                 violations.append(
                     "Certificate/%s: dnsNames missing hostname %s"
                     % (CERTIFICATE_NAME, hostname))
-        issuer_ref = spec.get("issuerRef") or {}
-        if (issuer_ref.get("kind") != "Issuer"
-                or issuer_ref.get("name") != ISSUER_NAME):
+        issuer_ref = _block(certificate, r"^  issuerRef:", 2)
+        if (_field(issuer_ref, "kind") != "Issuer"
+                or _field(issuer_ref, "name") != ISSUER_NAME):
             violations.append(
-                "Certificate/%s: issuerRef must target Issuer/%s, got %r"
-                % (CERTIFICATE_NAME, ISSUER_NAME, issuer_ref))
+                "Certificate/%s: issuerRef must target Issuer/%s"
+                % (CERTIFICATE_NAME, ISSUER_NAME))
     _one(docs, "Issuer", ISSUER_NAME, violations)
 
 
-def check_render(mode, docs):
-    """Return a list of violation strings for a parsed helm render."""
+def check_render(mode, text):
+    """Return a list of violation strings for a rendered helm output."""
     violations = []
+    docs = _documents(text)
     for doc in docs:
-        kind = doc.get("kind") or ""
-        if isinstance(kind, str) and kind.endswith("Route"):
-            if doc.get("apiVersion") != ROUTE_API_VERSION:
-                violations.append(
-                    "%s/%s: apiVersion must be %s, got %r"
-                    % (kind, (doc.get("metadata") or {}).get("name"),
-                       ROUTE_API_VERSION, doc.get("apiVersion")))
+        kind = _top(doc, "kind") or ""
+        if kind.endswith("Route") and _top(doc, "apiVersion") != ROUTE_API_VERSION:
+            violations.append(
+                "%s/%s: apiVersion must be %s, got %r"
+                % (kind, _metadata_name(doc), ROUTE_API_VERSION,
+                   _top(doc, "apiVersion")))
     _check_gateway(mode, docs, violations)
     _check_listenerset(mode, docs, violations)
     _check_routes(mode, docs, violations)
@@ -222,8 +354,7 @@ def main(argv=None):
     parser.add_argument("rendered", help="path to the helm template output")
     args = parser.parse_args(argv)
     with open(args.rendered, encoding="utf-8") as handle:
-        docs = [doc for doc in yaml.safe_load_all(handle) if doc]
-    violations = check_render(args.mode, docs)
+        violations = check_render(args.mode, handle.read())
     for violation in violations:
         print(violation)
     return 1 if violations else 0

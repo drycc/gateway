@@ -1,7 +1,10 @@
 """Unit tests for the static render assertions in render-assertions.py.
 
 Run with: python3 -m unittest _tests/test_render_assertions.py -v
-Requires PyYAML (pinned to pyyaml==6.0.2 in the test-render.sh venv).
+
+Standard library only. The fixtures are serialized with a tiny local YAML
+writer so the tests exercise the same text path as `helm template`, without
+depending on PyYAML.
 """
 
 import importlib.util
@@ -11,14 +14,65 @@ import tempfile
 import unittest
 from pathlib import Path
 
-import yaml
-
 _SCRIPT = Path(__file__).with_name("render-assertions.py")
 _spec = importlib.util.spec_from_file_location("render_assertions", _SCRIPT)
 render_assertions = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(render_assertions)
 
 GATEWAY_GROUP = "gateway.networking.k8s.io"
+
+
+def _scalar(value):
+    if value is True:
+        return "true"
+    if value is False:
+        return "false"
+    if value is None:
+        return "null"
+    if value == "":
+        return '""'
+    return str(value)
+
+
+def to_yaml(value, indent=0):
+    """Serialize the simple dict/list/scalar fixtures as YAML."""
+    pad = " " * indent
+    if isinstance(value, dict):
+        if not value:
+            return pad + "{}"
+        lines = []
+        for key, val in value.items():
+            if isinstance(val, dict):
+                if not val:
+                    lines.append("%s%s: {}" % (pad, key))
+                else:
+                    lines.append("%s%s:" % (pad, key))
+                    lines.append(to_yaml(val, indent + 2))
+            elif isinstance(val, list):
+                if not val:
+                    lines.append("%s%s: []" % (pad, key))
+                else:
+                    lines.append("%s%s:" % (pad, key))
+                    lines.append(to_yaml(val, indent))
+            else:
+                lines.append("%s%s: %s" % (pad, key, _scalar(val)))
+        return "\n".join(lines)
+    if isinstance(value, list):
+        if not value:
+            return pad + "[]"
+        lines = []
+        for item in value:
+            if isinstance(item, dict):
+                sub = to_yaml(item, indent + 2).splitlines()
+                lines.append("%s- %s" % (pad, sub[0].strip()))
+                lines.extend(sub[1:])
+            elif isinstance(item, list):
+                lines.append("%s-" % pad)
+                lines.append(to_yaml(item, indent + 2))
+            else:
+                lines.append("%s- %s" % (pad, _scalar(item)))
+        return "\n".join(lines)
+    return pad + _scalar(value)
 
 
 def gateway_doc(mode):
@@ -153,23 +207,20 @@ def render_docs(mode):
 
 
 def render_yaml(mode):
-    return "---\n".join(yaml.safe_dump(doc) for doc in render_docs(mode))
-
-
-def load_yaml(text):
-    return [doc for doc in yaml.safe_load_all(text) if doc]
+    return "\n---\n".join(to_yaml(doc) for doc in render_docs(mode))
 
 
 class CheckRenderTests(unittest.TestCase):
     def check(self, mode, docs):
-        return render_assertions.check_render(mode, docs)
+        return render_assertions.check_render(
+            mode, "\n---\n".join(to_yaml(doc) for doc in docs))
 
     def test_valid_default_render_passes(self):
-        self.assertEqual(self.check("default", load_yaml(render_yaml("default"))), [])
+        self.assertEqual(self.check("default", render_docs("default")), [])
 
     def test_valid_cert_manager_render_passes(self):
         self.assertEqual(
-            self.check("cert-manager", load_yaml(render_yaml("cert-manager"))), [])
+            self.check("cert-manager", render_docs("cert-manager")), [])
 
     def test_bad_route_api_version_is_a_violation(self):
         docs = render_docs("default")
@@ -291,7 +342,7 @@ class CommandLineTests(unittest.TestCase):
         for doc in docs:
             if doc["kind"] == "HTTPRoute":
                 doc["apiVersion"] = "gateway.networking.k8s.io/v1beta1"
-        text = "---\n".join(yaml.safe_dump(doc) for doc in docs)
+        text = "\n---\n".join(to_yaml(doc) for doc in docs)
         result = self.run_script("default", text)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         lines = [line for line in result.stdout.splitlines() if line.strip()]

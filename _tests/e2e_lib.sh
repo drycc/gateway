@@ -50,10 +50,6 @@ e2e_cluster_name() {
   fi
 }
 
-# Pinned tool versions. kind v0.32.0 matches the local runner and the
-# Passport/Controller harnesses; helm v4 matches the render gate.
-KIND_VERSION=${KIND_VERSION:-v0.32.0}
-
 # Fixed namespace the drycc gateway chart and the echo backend are installed
 # in; the _tests manifests hardcode it and chart routes use namespace-local
 # backendRefs. Not configurable (Storage's fixed NAMESPACE convention).
@@ -673,17 +669,16 @@ setup_kind() {
   if [ -z "${KIND_EXPERIMENTAL_PROVIDER:-}" ]; then
     export KIND_EXPERIMENTAL_PROVIDER=podman
   fi
-  # Preflight: record tool versions and pin kind/helm behavior.
+  # Preflight: record tool versions. The host kind is authoritative
+  # (Controller/Database convention): any valid version is used as-is and
+  # recorded, not pinned. Helm v3 and v4 both run this chart's commands.
   local kind_actual helm_actual
   kind_actual=$(kind version 2> /dev/null | awk '{print $2}')
   helm_actual=$(helm version --short 2> /dev/null)
   log "preflight: kind=${kind_actual:-unknown} helm=${helm_actual:-unknown} podman=$(podman --version 2> /dev/null) kubectl=$(kubectl version --client 2> /dev/null | head -n 1)"
-  if [ "$kind_actual" != "$KIND_VERSION" ]; then
-    fail "kind $KIND_VERSION required, found ${kind_actual:-unknown}; install the pinned kind or set KIND_VERSION"
-  fi
   case "$helm_actual" in
-    v4.*) ;;
-    *) fail "helm v4 required, found ${helm_actual:-unknown}" ;;
+    v3.* | v4.*) ;;
+    *) fail "helm v3 or v4 required, found ${helm_actual:-unknown}" ;;
   esac
   check_podman_prerequisites
   if [ "${E2E_REUSE:-0}" = "1" ] && kind get clusters 2> /dev/null | grep -qx "$CLUSTER"; then
