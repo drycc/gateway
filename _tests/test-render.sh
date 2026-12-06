@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Static render gate: helm template both values sets and assert the
-# Gateway API wiring. PyYAML is installed into a throwaway venv under
-# ${TMPDIR:-/tmp} (never the host user site) and removed on exit.
+# Static render gate: helm lint and helm template both values sets and
+# assert the Gateway API wiring. PyYAML is installed into a throwaway venv
+# under ${TMPDIR:-/tmp} (never the host user site) and removed on exit.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -21,6 +21,7 @@ for mode in default cert-manager; do
   if [ "$mode" = "cert-manager" ]; then
     values="_tests/render-values-tls.yaml"
   fi
+  helm lint charts/gateway -f "$values"
   rendered="$work_dir/rendered-$mode.yaml"
   helm template drycc-gateway charts/gateway -f "$values" > "$rendered"
   "$venv_python" _tests/render-assertions.py --mode "$mode" "$rendered"

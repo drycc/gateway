@@ -2,8 +2,9 @@
 
 ## Static render gate
 
-`test-render.sh` renders `charts/gateway` with `helm template` for two
-values sets and asserts the Gateway API wiring with `render-assertions.py`:
+`test-render.sh` runs `helm lint` and `helm template` on `charts/gateway`
+for two values sets and asserts the Gateway API wiring with
+`render-assertions.py`:
 
 - `render-values.yaml` (default mode): `gatewayClass: eg`, one HTTP app
   (`e2e-echo`, hostname `echo.example.test`) and one TCP app (`e2e-tcp`,
@@ -21,7 +22,7 @@ into the host user site.
 ### Running
 
 ```bash
-make test-render          # unit tests + both render modes
+make test-render          # unit tests + lint + both render modes
 _tests/test-render.sh     # same, without make
 ```
 

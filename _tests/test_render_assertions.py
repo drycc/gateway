@@ -190,6 +190,15 @@ class CheckRenderTests(unittest.TestCase):
         self.assertTrue(violations)
         self.assertTrue(any("sectionName" in v for v in violations), violations)
 
+    def test_httproute_missing_section_name_is_a_violation(self):
+        docs = render_docs("default")
+        for doc in docs:
+            if doc["kind"] == "HTTPRoute":
+                del doc["spec"]["parentRefs"][0]["sectionName"]
+        violations = self.check("default", docs)
+        self.assertTrue(violations)
+        self.assertTrue(any("sectionName" in v for v in violations), violations)
+
     def test_cert_manager_render_missing_certificate_is_a_violation(self):
         docs = [doc for doc in render_docs("cert-manager")
                 if doc["kind"] != "Certificate"]
