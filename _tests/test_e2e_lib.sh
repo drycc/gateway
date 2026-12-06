@@ -17,8 +17,8 @@
 #     is killed too.
 #   - setup_kind asserts podman/kind/kubectl/helm, records versions, fails
 #     loudly on a wrong kind version or rootless cgroup v1, selects the
-#     podman provider only when Docker is absent, creates the named
-#     cluster, and waits for node Ready.
+#     podman provider unless one is inherited, creates or reuses the named
+#     cluster, and waits for node Ready on both paths.
 #   - gateway-e2e.sh --list matches the scenario registry for both
 #     PROFILE=core and PROFILE=extended, and unknown scenarios fail.
 
@@ -285,8 +285,9 @@ check "cleanup removes a harness kubeconfig under \$E2E_TMP" \
 
 # make_setup_sandbox <dir> <kind-log> <kubectl-log> <podman-log>: a PATH
 # directory with fake cluster tools plus symlinks to the coreutils
-# setup_kind needs. Restricting PATH to this directory guarantees Docker
-# is absent regardless of the host, so provider selection is deterministic.
+# setup_kind needs. Restricting PATH to this directory makes Docker
+# presence deterministic: absent by default, or add a fake `docker` to
+# simulate a host that has the CLI.
 make_setup_sandbox() {
   local dir=$1 kind_log=$2 kubectl_log=$3 podman_log=$4
   mkdir -p "$dir"
@@ -300,6 +301,9 @@ make_setup_sandbox() {
 printf 'kind %s\n' "\$*" >> "$kind_log"
 if [ "\$1" = "version" ]; then
   printf 'kind %s go1.26.3 linux/amd64\n' "\${FAKE_KIND_VERSION:-v0.32.0}"
+fi
+if [ "\$1" = "get" ] && [ "\$2" = "clusters" ]; then
+  printf '%s\n' "\${FAKE_KIND_CLUSTERS:-}"
 fi
 exit 0
 EOF
@@ -383,7 +387,7 @@ setup_kind_keeps_existing_provider_with_docker() {
   )
 }
 
-setup_kind_no_provider_forced_with_docker() {
+setup_kind_selects_podman_even_with_docker() {
   local dir="$TEST_TMP/setup-docker-unset"
   make_setup_sandbox "$dir" "$TEST_TMP/setup-docker-unset-kind.log" \
     "$TEST_TMP/setup-docker-unset-kubectl.log" "$TEST_TMP/setup-docker-unset-podman.log"
@@ -396,8 +400,31 @@ setup_kind_no_provider_forced_with_docker() {
     KUBECONFIG="$E2E_TMP/kubeconfig-setup-docker-unset"
     E2E_REUSE=0
     setup_kind || exit 1
-    [ -z "${KIND_EXPERIMENTAL_PROVIDER:-}" ]
+    # The harness always runs kind on podman, even when the docker CLI
+    # exists on the host (a shared agent may have no Docker daemon).
+    [ "${KIND_EXPERIMENTAL_PROVIDER:-}" = "podman" ]
   )
+}
+
+setup_kind_reuse_waits_ready() {
+  local dir="$TEST_TMP/setup-reuse"
+  local kind_log="$TEST_TMP/setup-reuse-kind.log"
+  local kubectl_log="$TEST_TMP/setup-reuse-kubectl.log"
+  make_setup_sandbox "$dir" "$kind_log" "$kubectl_log" \
+    "$TEST_TMP/setup-reuse-podman.log"
+  (
+    export PATH="$dir"
+    export FAKE_KIND_CLUSTERS=drycc-gateway-e2e-dev
+    CLUSTER=drycc-gateway-e2e-dev
+    KUBECONFIG="$HOME/.cache/drycc-gateway-e2e/kubeconfig-drycc-gateway-e2e-dev"
+    E2E_REUSE=1
+    setup_kind
+  ) || return 1
+  # The existing cluster is reused, never recreated, and node Ready is
+  # still asserted before scenarios run.
+  grep -q 'create cluster' "$kind_log" && return 1
+  grep -q '^kind get clusters$' "$kind_log" || return 1
+  grep -q '^kubectl wait --for=condition=Ready nodes --all --timeout=180s$' "$kubectl_log"
 }
 
 setup_kind_fails_on_wrong_kind_version() {
@@ -506,10 +533,12 @@ setup_kind_fails_without_podman() {
 
 check "setup_kind creates the named cluster, waits Ready, selects podman" \
   setup_kind_creates_cluster_and_waits_ready
+check "setup_kind reuse path waits for node Ready without recreating" \
+  setup_kind_reuse_waits_ready
 check "setup_kind keeps an inherited provider when Docker is present" \
   setup_kind_keeps_existing_provider_with_docker
-check "setup_kind does not force podman when Docker is present" \
-  setup_kind_no_provider_forced_with_docker
+check "setup_kind selects podman even when Docker is present" \
+  setup_kind_selects_podman_even_with_docker
 check "setup_kind fails loudly on a wrong kind version" \
   setup_kind_fails_on_wrong_kind_version
 check "setup_kind fails loudly on rootless podman with cgroup v1" \

@@ -85,9 +85,10 @@ check_podman_prerequisites() {
 
 setup_kind() {
   require_cmd podman kind kubectl helm
-  # Select the podman provider when Docker is absent; never override an
-  # inherited provider choice.
-  if [ -z "${KIND_EXPERIMENTAL_PROVIDER:-}" ] && ! command -v docker > /dev/null 2>&1; then
+  # This harness always runs kind on podman, even on hosts that have the
+  # docker CLI (a shared agent may have no Docker daemon); never override
+  # an inherited provider choice.
+  if [ -z "${KIND_EXPERIMENTAL_PROVIDER:-}" ]; then
     export KIND_EXPERIMENTAL_PROVIDER=podman
   fi
   # Preflight: record tool versions and pin kind/helm behavior.
@@ -105,6 +106,7 @@ setup_kind() {
   check_podman_prerequisites
   if [ "${E2E_REUSE:-0}" = "1" ] && kind get clusters 2> /dev/null | grep -qx "$CLUSTER"; then
     log "reuse kind cluster $CLUSTER"
+    kubectl wait --for=condition=Ready nodes --all --timeout=180s
     return
   fi
   log "create kind cluster $CLUSTER"

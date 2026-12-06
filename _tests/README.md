@@ -50,9 +50,10 @@ upgrade scenarios land in Task 3.
   and fails loudly when a pin is not met.
 - Rootless podman requires cgroup v2 with user delegation; the preflight
   fails loudly on rootless cgroup v1 instead of deep inside cluster
-  creation. When Docker is absent the podman provider is selected
-  automatically (`KIND_EXPERIMENTAL_PROVIDER=podman`); an inherited
-  provider choice is never overridden.
+  creation. The harness always selects the podman provider
+  (`KIND_EXPERIMENTAL_PROVIDER=podman`), even on hosts with the docker
+  CLI; an inherited provider choice is never overridden. Reused clusters
+  also wait for node Ready before scenarios run.
 
 ### Running
 
