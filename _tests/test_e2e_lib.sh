@@ -21,6 +21,10 @@
 #     cluster, and waits for node Ready on both paths.
 #   - gateway-e2e.sh --list matches the scenario registry for both
 #     PROFILE=core and PROFILE=extended, and unknown scenarios fail.
+#   - install_gateway_crds renders the standard channel, applies
+#     server-side, honors EG_CHARTS_URL, and fails loudly (reporting the
+#     CRDs present) when the ListenerSet CRD is missing;
+#     install_envoy_gateway uses GatewayNamespace mode with crds disabled.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation; the sourced library (cleanup/setup_kind) reads
@@ -552,6 +556,173 @@ check "setup_kind fails loudly when podman info is unusable" \
 check "setup_kind fails when podman is missing" \
   setup_kind_fails_without_podman
 
+# --------------------------------------------------------- install helpers
+
+# make_install_sandbox <dir>: a restricted PATH directory with fake
+# helm/kubectl/podman/kind that record invocations, plus coreutils symlinks.
+# kubectl succeeds for `get crd listenersets...` unless FAKE_NO_LISTENERSET=1;
+# podman `image exists` succeeds unless FAKE_IMAGE_EXISTS=1 (forces a pull).
+make_install_sandbox() {
+  local dir=$1
+  mkdir -p "$dir"
+  local tool
+  for tool in awk bash cat env grep head mkdir rm sleep tail tr; do
+    ln -sf "$(command -v "$tool")" "$dir/$tool"
+  done
+  cat > "$dir/helm" << EOF
+#!/usr/bin/env bash
+printf 'helm %s\n' "\$*" >> "$dir/helm.log"
+if [ "\$1" = "template" ]; then
+  printf 'rendered-crds\n'
+fi
+exit 0
+EOF
+  cat > "$dir/kubectl" << EOF
+#!/usr/bin/env bash
+printf 'kubectl %s\n' "\$*" >> "$dir/kubectl.log"
+case "\$*" in
+  *' -f -') cat > "$dir/apply-stdin.yaml" ;;
+esac
+if [ "\$1" = "get" ] && [ "\$2" = "crd" ] && [ "\${3:-}" = "listenersets.gateway.networking.k8s.io" ]; then
+  [ "\${FAKE_NO_LISTENERSET:-0}" = "1" ] && exit 1
+  exit 0
+fi
+if [ "\$1" = "get" ] && [ "\$2" = "crd" ] && [ "\${3:-}" = "-o" ]; then
+  printf 'customresourcedefinition.apiextensions.k8s.io/gateways.gateway.networking.k8s.io\n'
+fi
+exit 0
+EOF
+  cat > "$dir/podman" << EOF
+#!/usr/bin/env bash
+printf 'podman %s\n' "\$*" >> "$dir/podman.log"
+if [ "\$1" = "image" ] && [ "\$2" = "exists" ]; then
+  [ "\${FAKE_IMAGE_EXISTS:-0}" = "1" ] && exit 1
+fi
+exit 0
+EOF
+  cat > "$dir/kind" << EOF
+#!/usr/bin/env bash
+printf 'kind %s\n' "\$*" >> "$dir/kind.log"
+exit 0
+EOF
+  chmod +x "$dir/helm" "$dir/kubectl" "$dir/podman" "$dir/kind"
+}
+
+install_crds_applies_server_side_and_checks_listenerset() {
+  local dir="$TEST_TMP/install-crds-ok"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    install_gateway_crds
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^helm template envoy-gateway-crds oci://docker.io/envoyproxy/gateway-crds-helm --version v1.10.0 --set crds.gatewayAPI.enabled=true --set crds.gatewayAPI.channel=standard --set crds.envoyGateway.enabled=true$' "$dir/helm.log" || return 1
+  grep -q '^kubectl apply --server-side --force-conflicts -f ' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl get crd listenersets.gateway.networking.k8s.io$' "$dir/kubectl.log"
+}
+
+install_crds_fails_loudly_without_listenerset() {
+  local dir="$TEST_TMP/install-crds-no-ls" out status
+  make_install_sandbox "$dir"
+  out=$(
+    export PATH="$dir"
+    export FAKE_NO_LISTENERSET=1
+    CLUSTER=drycc-gateway-e2e-test
+    install_gateway_crds 2>&1
+  )
+  status=$?
+  [ "$status" -ne 0 ] || return 1
+  printf '%s' "$out" | grep -q 'ListenerSet CRD missing' || return 1
+  # The failure reports the CRDs actually present.
+  printf '%s' "$out" | grep -q 'gateways.gateway.networking.k8s.io'
+}
+
+install_crds_honors_eg_charts_url() {
+  local dir="$TEST_TMP/install-crds-mirror"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export EG_CHARTS_URL=oci://docker.m.daocloud.io/envoyproxy
+    CLUSTER=drycc-gateway-e2e-test
+    install_gateway_crds
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^helm template envoy-gateway-crds oci://docker.m.daocloud.io/envoyproxy/gateway-crds-helm ' "$dir/helm.log"
+}
+
+install_envoy_gateway_uses_gateway_namespace_mode() {
+  local dir="$TEST_TMP/install-eg"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    install_envoy_gateway
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^helm upgrade --install envoy-gateway oci://docker.io/envoyproxy/gateway-helm --version v1.10.0 -n envoy-gateway-system --create-namespace --set crds.enabled=false --set config.envoyGateway.provider.kubernetes.deploy.type=GatewayNamespace --wait --timeout 300s$' "$dir/helm.log" || return 1
+  # The controller/certgen image is preloaded before the helm install.
+  grep -q "^kind load image-archive $E2E_TMP/docker.io_envoyproxy_gateway_v1.10.0.tar --name drycc-gateway-e2e-test$" "$dir/kind.log"
+}
+
+install_chart_preloads_envoy_image() {
+  local dir="$TEST_TMP/install-chart"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    install_chart
+  ) > /dev/null 2>&1 || return 1
+  grep -q "^helm upgrade --install gateway $TEST_TMP/fake-repo/charts/gateway -n drycc-gateway --create-namespace -f $TEST_TMP/fake-repo/_tests/values.yaml$" "$dir/helm.log" || return 1
+  grep -q "^kind load image-archive $E2E_TMP/docker.io_envoyproxy_envoy_distroless-v1.40.2.tar --name drycc-gateway-e2e-test$" "$dir/kind.log"
+}
+
+install_echo_backend_preloads_pulls_when_absent() {
+  local dir="$TEST_TMP/install-echo"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_IMAGE_EXISTS=1
+    CLUSTER=drycc-gateway-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    install_echo_backend
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^podman pull docker.io/hashicorp/http-echo:0.2.3$' "$dir/podman.log" || return 1
+  grep -q '^podman save --format docker-archive -o '"$E2E_TMP"'/docker.io_hashicorp_http-echo_0.2.3.tar docker.io/hashicorp/http-echo:0.2.3$' "$dir/podman.log" || return 1
+  grep -q "^kind load image-archive $E2E_TMP/docker.io_hashicorp_http-echo_0.2.3.tar --name drycc-gateway-e2e-test$" "$dir/kind.log" || return 1
+  grep -q "^kubectl apply -f $TEST_TMP/fake-repo/_tests/echo.yaml$" "$dir/kubectl.log" || return 1
+  grep -q '^kubectl -n drycc-gateway rollout status deployment/e2e-echo --timeout=300s$' "$dir/kubectl.log"
+}
+
+install_gateway_class_orders_envoyproxy_first() {
+  local dir="$TEST_TMP/install-gwc"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    install_gateway_class
+  ) > /dev/null 2>&1 || return 1
+  grep -q '^kubectl apply --server-side -f -$' "$dir/kubectl.log" || return 1
+  # EnvoyProxy must be applied before the GatewayClass referencing it.
+  awk '/^kind: EnvoyProxy/{ep=NR} /^kind: GatewayClass/{gc=NR} END{exit !(ep && gc && ep<gc)}' \
+    "$dir/apply-stdin.yaml" || return 1
+  grep -q 'image: docker.io/envoyproxy/envoy:distroless-v1.40.2' "$dir/apply-stdin.yaml" || return 1
+  grep -q 'type: ClusterIP' "$dir/apply-stdin.yaml"
+}
+
+check "install_gateway_crds renders standard channel and applies server-side" \
+  install_crds_applies_server_side_and_checks_listenerset
+check "install_gateway_crds fails loudly when the ListenerSet CRD is absent" \
+  install_crds_fails_loudly_without_listenerset
+check "install_gateway_crds honors EG_CHARTS_URL" \
+  install_crds_honors_eg_charts_url
+check "install_envoy_gateway installs GatewayNamespace mode with crds disabled" \
+  install_envoy_gateway_uses_gateway_namespace_mode
+check "install_gateway_class applies EnvoyProxy before GatewayClass, ClusterIP, pinned image" \
+  install_gateway_class_orders_envoyproxy_first
+check "install_chart preloads the Envoy data-plane image and installs the chart" \
+  install_chart_preloads_envoy_image
+check "install_echo_backend pulls when absent, preloads, applies, waits rollout" \
+  install_echo_backend_preloads_pulls_when_absent
+
 # ------------------------------------------------------------- orchestrator
 
 # The orchestrator must list the registered core scenarios, and must
@@ -562,7 +733,7 @@ orchestrator_list_ok() {
   out=$(E2E_KEEP=1 bash "$SCRIPT_DIR/gateway-e2e.sh" --list 2> /dev/null)
   status=$?
   [ "$status" -eq 0 ] || return 1
-  [ "$out" = "smoke" ]
+  [ "$out" = $'install\nprogramming' ]
 }
 
 orchestrator_extended_list_ok() {
@@ -571,7 +742,7 @@ orchestrator_extended_list_ok() {
     2> /dev/null)
   status=$?
   [ "$status" -eq 0 ] || return 1
-  [ "$out" = "smoke" ]
+  [ "$out" = $'install\nprogramming' ]
 }
 
 orchestrator_unknown_scenario_fails() {

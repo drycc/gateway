@@ -1,0 +1,16 @@
+# Live E2E values for charts/gateway: one HTTP echo app, cert-manager off.
+# The chart routes use namespace-local backendRefs, so the release and the
+# echo backend share the drycc-gateway namespace.
+gatewayClass: eg
+
+global:
+  platformDomain: example.test
+  certManagerEnabled: false
+
+apps:
+- name: e2e-echo
+  hostname: echo.example.test
+  protocol: HTTP
+  services:
+  - name: e2e-echo
+    port: 8080

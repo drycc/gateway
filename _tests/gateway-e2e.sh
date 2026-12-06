@@ -12,6 +12,13 @@
 #   E2E_ONLY=<scenario>    run one scenario
 #   DEV_REGISTRY           image registry coordinates (see _tests/README.md)
 #   KIND_VERSION           pinned kind release (default: v0.32.0)
+#   EG_CHARTS_URL          OCI registry for Envoy Gateway charts
+#                          (default: oci://docker.io/envoyproxy)
+#   ENVOY_GATEWAY_VERSION  pinned Envoy Gateway release (default: v1.10.0)
+#   ECHO_IMAGE             pinned echo backend image preloaded into kind
+#   EG_CONTROLLER_IMAGE    EG control-plane image preloaded into kind
+#   EG_ENVOY_IMAGE         Envoy data-plane image preloaded into kind
+#                          (see _tests/README.md for defaults)
 #
 # Scenario names use hyphens everywhere the user sees them; they map to
 # scenario_<underscored> shell functions below.
@@ -40,15 +47,36 @@ fi
 export CLUSTER KUBECONFIG
 export PATH="$E2E_TMP/bin:$PATH"
 
-# Scenario registry. The skeleton ships only a read-only smoke check;
-# Task 3 adds the Envoy Gateway install, routing, TLS, and upgrade
-# scenarios. Scenario names map to scenario_<name> functions below.
-CORE_SCENARIOS=(smoke)
+# Scenario registry. Core covers the Envoy Gateway install and the Gateway
+# API programming assertions; routing, TLS, and upgrade scenarios land in
+# later tasks. Scenario names map to scenario_<name> functions below.
+CORE_SCENARIOS=(install programming)
 EXTENDED_SCENARIOS=()
 
-scenario_smoke() {
-  kubectl get nodes -o wide
-  log "cluster $CLUSTER is Ready"
+scenario_install() {
+  install_gateway_crds
+  install_envoy_gateway
+  install_gateway_class
+  install_chart
+  install_echo_backend
+}
+
+scenario_programming() {
+  wait_for 300 gatewayclass_accepted \
+    || fail "GatewayClass/eg did not reach Accepted=True within 300s"
+  log "GatewayClass/eg Accepted=True"
+  wait_for 300 gateway_accepted_programmed \
+    || fail "Gateway/drycc-gateway did not reach Accepted=True and Programmed=True within 300s"
+  log "Gateway/drycc-gateway Accepted=True Programmed=True"
+  wait_for 300 listenerset_accepted_with_echo_listener \
+    || fail "ListenerSet/drycc-listenerset not Accepted=True with listener http-80-e2e-echo within 300s"
+  log "ListenerSet/drycc-listenerset Accepted=True with http-80-e2e-echo"
+  wait_for 300 httproute_parents_ready \
+    || fail "HTTPRoute/e2e-echo parents not all Accepted=True and ResolvedRefs=True within 300s"
+  log "HTTPRoute/e2e-echo all parents Accepted=True ResolvedRefs=True"
+  wait_for 300 envoy_dataplane_ready \
+    || fail "Envoy data-plane Deployment/Service for drycc-gateway not Ready within 300s"
+  log "Envoy data-plane Deployment/Service Ready"
 }
 
 selected_scenarios() {

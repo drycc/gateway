@@ -54,6 +54,231 @@ e2e_cluster_name() {
 # Passport/Controller harnesses; helm v4 matches the render gate.
 KIND_VERSION=${KIND_VERSION:-v0.32.0}
 
+# Namespace the drycc gateway chart and the echo backend are installed in;
+# chart routes use namespace-local backendRefs.
+E2E_NAMESPACE=${E2E_NAMESPACE:-drycc-gateway}
+
+# Envoy Gateway release pinned to Workflow install_gateway. EG_CHARTS_URL
+# makes the OCI chart registry configurable: point it at a mirror such as
+# oci://docker.m.daocloud.io/envoyproxy (same chart digests) when docker.io
+# is unreachable. Helm has no registry-mirror mechanism.
+ENVOY_GATEWAY_VERSION=${ENVOY_GATEWAY_VERSION:-v1.10.0}
+EG_CHARTS_URL=${EG_CHARTS_URL:-oci://docker.io/envoyproxy}
+
+# Pinned echo backend image; preloaded into kind by install_echo_backend.
+ECHO_IMAGE=${ECHO_IMAGE:-docker.io/hashicorp/http-echo:0.2.3}
+
+# Images for the EG control plane (also used by the chart's certgen hook
+# Job) and the managed Envoy data plane. They are preloaded into kind
+# because cluster-node registry egress can differ from the host's (observed
+# live: node DNS for registry-1.docker.io times out while host pulls work).
+# EG_ENVOY_IMAGE pins the same Envoy release as EG's built-in
+# DefaultEnvoyProxyImage but by tag: podman save rewrites the manifest, so a
+# digest-pinned reference can never resolve from a preloaded archive. The
+# harness EnvoyProxy sets this image explicitly. Override EG_ENVOY_IMAGE
+# together with ENVOY_GATEWAY_VERSION.
+EG_CONTROLLER_IMAGE=${EG_CONTROLLER_IMAGE:-docker.io/envoyproxy/gateway:$ENVOY_GATEWAY_VERSION}
+EG_ENVOY_IMAGE=${EG_ENVOY_IMAGE:-docker.io/envoyproxy/envoy:distroless-v1.40.2}
+
+# ------------------------------------------------------- install helpers
+
+# kind_load_retry <archive>: kind load image-archive with bounded retries
+# (Controller/Passport harness convention).
+kind_load_retry() {
+  local archive=$1
+  local attempt
+  for attempt in 1 2 3; do
+    if kind load image-archive "$archive" --name "$CLUSTER"; then
+      return 0
+    fi
+    warn "kind load failed, retry $attempt/3"
+    sleep 3
+  done
+  return 1
+}
+
+# kind_load_image <image>: pull on the host if absent, then load into this
+# run's kind cluster so pods never depend on in-cluster registry egress.
+# `kind load docker-image` shells out to the docker CLI for the host-side
+# inspect/save even under the podman provider, so save a docker-archive
+# with podman and load that instead.
+kind_load_image() {
+  local image=$1
+  log "preload image $image into kind cluster $CLUSTER"
+  podman image exists "$image" || podman pull "$image"
+  local archive
+  archive="$E2E_TMP/$(printf '%s' "$image" | tr '/:@' '___').tar"
+  podman save --format docker-archive -o "$archive" "$image" > /dev/null
+  kind_load_retry "$archive"
+  rm -f "$archive"
+}
+
+install_gateway_crds() {
+  log "render Gateway API standard-channel + Envoy Gateway CRDs (EG $ENVOY_GATEWAY_VERSION)"
+  helm template envoy-gateway-crds "$EG_CHARTS_URL/gateway-crds-helm" \
+    --version "$ENVOY_GATEWAY_VERSION" \
+    --set crds.gatewayAPI.enabled=true \
+    --set crds.gatewayAPI.channel=standard \
+    --set crds.envoyGateway.enabled=true \
+    > "$E2E_TMP/gateway-crds.yaml"
+  # Rendered CRDs exceed the 1MB helm release Secret limit, so they are
+  # applied with server-side apply, not helm-installed (Workflow pattern).
+  kubectl apply --server-side --force-conflicts -f "$E2E_TMP/gateway-crds.yaml"
+  # The chart programs a ListenerSet; a standard channel without that CRD
+  # is a product gap, not a harness skip. Stop and report what is present.
+  if ! kubectl get crd listenersets.gateway.networking.k8s.io > /dev/null 2>&1; then
+    warn "Gateway API CRDs present after apply:"
+    kubectl get crd -o name | grep 'gateway.networking.k8s.io' >&2 || true
+    fail "ListenerSet CRD missing from the standard channel bundled by EG $ENVOY_GATEWAY_VERSION"
+  fi
+  log "ListenerSet CRD present"
+}
+
+install_envoy_gateway() {
+  log "install Envoy Gateway $ENVOY_GATEWAY_VERSION (GatewayNamespace mode)"
+  # The certgen hook Job and the controller run this image; preload it so
+  # the install never waits on in-cluster docker.io egress.
+  kind_load_image "$EG_CONTROLLER_IMAGE"
+  # The chart's bundled crds/ subchart is install-only and never upgrades
+  # CRDs; install_gateway_crds owns the CRDs, so it stays disabled.
+  helm upgrade --install envoy-gateway "$EG_CHARTS_URL/gateway-helm" \
+    --version "$ENVOY_GATEWAY_VERSION" \
+    -n envoy-gateway-system --create-namespace \
+    --set crds.enabled=false \
+    --set config.envoyGateway.provider.kubernetes.deploy.type=GatewayNamespace \
+    --wait --timeout 300s
+}
+
+install_gateway_class() {
+  log "apply EnvoyProxy/eg and GatewayClass/eg (ClusterIP data-plane Service)"
+  # No MetalLB in kind: the data-plane Service is ClusterIP and later
+  # scenarios reach it through port-forward. EnvoyProxy is applied BEFORE
+  # the GatewayClass: EG v1.10.0 evaluates parametersRef only on
+  # GatewayClass events, so a GatewayClass created first can stick at
+  # Accepted=False (InvalidParameters) until it is touched again.
+  # container.image pins the data plane by tag (see EG_ENVOY_IMAGE) so the
+  # preloaded archive resolves without in-cluster registry egress.
+  kubectl apply --server-side -f - << EOF
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: eg
+  namespace: envoy-gateway-system
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        replicas: 1
+        container:
+          image: $EG_ENVOY_IMAGE
+          resources:
+            requests: {cpu: 100m, memory: 128Mi}
+            limits: {cpu: 500m, memory: 512Mi}
+      envoyService:
+        type: ClusterIP
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: eg
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+  parametersRef:
+    group: gateway.envoyproxy.io
+    kind: EnvoyProxy
+    name: eg
+    namespace: envoy-gateway-system
+EOF
+}
+
+install_chart() {
+  log "install charts/gateway into $E2E_NAMESPACE"
+  # Installing the chart creates the Gateway, which spawns the Envoy data
+  # plane; preload its image for the same egress reason as the controller.
+  kind_load_image "$EG_ENVOY_IMAGE"
+  helm upgrade --install gateway "$REPO_ROOT/charts/gateway" \
+    -n "$E2E_NAMESPACE" --create-namespace \
+    -f "$REPO_ROOT/_tests/values.yaml"
+}
+
+install_echo_backend() {
+  kind_load_image "$ECHO_IMAGE"
+  kubectl apply -f "$REPO_ROOT/_tests/echo.yaml"
+  kubectl -n "$E2E_NAMESPACE" rollout status deployment/e2e-echo --timeout=300s
+}
+
+# ------------------------------------------- Gateway API status check steps
+# Each helper is one bounded poll step for wait_for: silent, non-zero until
+# the condition holds. Conditions are read with jsonpath or python3 over
+# `kubectl -o json`; there are no fixed sleeps.
+
+gatewayclass_accepted() {
+  [ "$(kubectl get gatewayclass eg \
+    -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2> /dev/null)" = "True" ]
+}
+
+gateway_accepted_programmed() {
+  local accepted programmed
+  accepted=$(kubectl -n "$E2E_NAMESPACE" get gateway drycc-gateway \
+    -o jsonpath='{.status.conditions[?(@.type=="Accepted")].status}' 2> /dev/null)
+  programmed=$(kubectl -n "$E2E_NAMESPACE" get gateway drycc-gateway \
+    -o jsonpath='{.status.conditions[?(@.type=="Programmed")].status}' 2> /dev/null)
+  [ "$accepted" = "True" ] && [ "$programmed" = "True" ]
+}
+
+listenerset_accepted_with_echo_listener() {
+  kubectl -n "$E2E_NAMESPACE" get listenerset drycc-listenerset -o json 2> /dev/null \
+    | python3 -c '
+import json, sys
+ls = json.load(sys.stdin)
+conds = ls.get("status", {}).get("conditions", [])
+if not any(c["type"] == "Accepted" and c["status"] == "True" for c in conds):
+    sys.exit(1)
+names = [l["name"] for l in ls.get("spec", {}).get("listeners", [])]
+sys.exit(0 if "http-80-e2e-echo" in names else 1)
+'
+}
+
+httproute_parents_ready() {
+  kubectl -n "$E2E_NAMESPACE" get httproute e2e-echo -o json 2> /dev/null \
+    | python3 -c '
+import json, sys
+route = json.load(sys.stdin)
+parents = route.get("status", {}).get("parents", [])
+if not parents:
+    sys.exit(1)
+for parent in parents:
+    conds = {c["type"]: c["status"] for c in parent.get("conditions", [])}
+    if conds.get("Accepted") != "True" or conds.get("ResolvedRefs") != "True":
+        sys.exit(1)
+'
+}
+
+# The Envoy data plane is discovered by the owning-gateway label, never by a
+# guessed name. Ready means: Deployment Available and the Service has at
+# least one ready endpoint address.
+envoy_dataplane_ready() {
+  local selector='gateway.envoyproxy.io/owning-gateway-name=drycc-gateway'
+  local deploy svc
+  deploy=$(kubectl -n "$E2E_NAMESPACE" get deployment -l "$selector" -o name 2> /dev/null)
+  [ -n "$deploy" ] || return 1
+  svc=$(kubectl -n "$E2E_NAMESPACE" get service -l "$selector" -o name 2> /dev/null)
+  [ -n "$svc" ] || return 1
+  kubectl -n "$E2E_NAMESPACE" wait --for=condition=Available "$deploy" --timeout=5s \
+    > /dev/null 2>&1 || return 1
+  kubectl -n "$E2E_NAMESPACE" get endpoints -l "$selector" -o json 2> /dev/null \
+    | python3 -c '
+import json, sys
+items = json.load(sys.stdin).get("items", [])
+for ep in items:
+    for subset in ep.get("subsets", []):
+        if subset.get("addresses"):
+            sys.exit(0)
+sys.exit(1)
+'
+}
+
 # Container runtime kind talks to; mirrors setup_kind's provider choice.
 container_runtime() {
   if [ -n "${KIND_EXPERIMENTAL_PROVIDER:-}" ]; then
@@ -123,15 +348,15 @@ EOF
   kubectl wait --for=condition=Ready nodes --all --timeout=180s
 }
 
-# prepare_environment: cluster preflight only in the skeleton; Task 3
-# extends it with image build/load and the Envoy Gateway/chart install.
+# prepare_environment: cluster preflight only. The Envoy Gateway/chart
+# install lives in the `install` scenario so `E2E_ONLY=programming` can run
+# against an uninstalled cluster (the TDD red path) or a reused one.
 prepare_environment() {
   setup_kind
 }
 
-# dump_diagnostics: bounded failure diagnostics. Skeleton stub; Task 3
-# fills in the Envoy Gateway / Gateway API collections. The orchestrator's
-# ERR trap (`dump_diagnostics; exit 1`) exits immediately afterwards, so
+# dump_diagnostics: bounded failure diagnostics. The orchestrator's ERR
+# trap (`dump_diagnostics; exit 1`) exits immediately afterwards, so
 # disabling errexit here never lets a failing run continue.
 dump_diagnostics() {
   trap - ERR
@@ -143,6 +368,15 @@ dump_diagnostics() {
     && [ -f "${KUBECONFIG:-}" ]; then
     kubectl get nodes -o wide > "$dir/nodes.txt" 2>&1
     tail -n 20 "$dir/nodes.txt" >&2
+    kubectl get gatewayclass -o yaml > "$dir/gatewayclasses.yaml" 2>&1
+    kubectl get gateway,listenerset,httproute -A -o yaml > "$dir/gateway-api.yaml" 2>&1
+    kubectl -n envoy-gateway-system get pods -o wide > "$dir/eg-pods.txt" 2>&1
+    kubectl -n envoy-gateway-system logs deployment/envoy-gateway --tail=100 \
+      > "$dir/eg-logs.txt" 2>&1
+    kubectl -n "$E2E_NAMESPACE" get pods,deploy,svc,endpoints -o wide \
+      > "$dir/namespace-resources.txt" 2>&1
+    tail -n 20 "$dir/eg-pods.txt" >&2
+    tail -n 20 "$dir/namespace-resources.txt" >&2
   fi
 }
 

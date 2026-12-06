@@ -1,0 +1,48 @@
+# Pinned HTTP echo backend for the gateway E2E suite. install_echo_backend
+# preloads the image into kind, so the pod never pulls from docker.io at
+# runtime (imagePullPolicy: IfNotPresent).
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: e2e-echo
+  namespace: drycc-gateway
+  labels:
+    app: e2e-echo
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: e2e-echo
+  template:
+    metadata:
+      labels:
+        app: e2e-echo
+    spec:
+      containers:
+      - name: echo
+        image: docker.io/hashicorp/http-echo:0.2.3
+        imagePullPolicy: IfNotPresent
+        args:
+        - -text=e2e-echo
+        - -listen=:8080
+        ports:
+        - name: http
+          containerPort: 8080
+        resources:
+          requests: {cpu: 10m, memory: 16Mi}
+          limits: {cpu: 100m, memory: 64Mi}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: e2e-echo
+  namespace: drycc-gateway
+  labels:
+    app: e2e-echo
+spec:
+  selector:
+    app: e2e-echo
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
