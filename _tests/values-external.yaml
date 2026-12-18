@@ -1,0 +1,17 @@
+# Live E2E values for charts/gateway with an operator-provided certificate
+# (certificateIssuer: external). The chart renders no Issuer/Certificate; the
+# harness creates a Certificate named drycc-tls through cert-manager so
+# the https listeners have a Secret to serve.
+gatewayClass: eg
+
+global:
+  platformDomain: example.test
+  certificateIssuer: external
+
+apps:
+- name: e2e-echo
+  hostname: echo.example.test
+  protocol: HTTP
+  services:
+  - name: e2e-echo
+    port: 8080

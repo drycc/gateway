@@ -75,21 +75,7 @@ def to_yaml(value, indent=0):
     return pad + _scalar(value)
 
 
-def gateway_doc(mode):
-    listeners = [
-        {"name": "tcp-9000", "port": 9000, "protocol": "TCP"},
-        {"name": "http-80", "port": 80, "protocol": "HTTP"},
-    ]
-    if mode == "cert-manager":
-        listeners.append({
-            "name": "https-443", "port": 443, "protocol": "HTTPS",
-            "tls": {
-                "mode": "Terminate",
-                "certificateRefs": [
-                    {"group": "", "kind": "Secret", "name": "drycc-auto-tls"},
-                ],
-            },
-        })
+def gateway_doc():
     return {
         "apiVersion": "gateway.networking.k8s.io/v1",
         "kind": "Gateway",
@@ -97,27 +83,28 @@ def gateway_doc(mode):
         "spec": {
             "gatewayClassName": "eg",
             "allowedListeners": {"namespaces": {"from": "All"}},
-            "listeners": listeners,
+            "listeners": [
+                {"name": "tcp-9000", "port": 9000, "protocol": "TCP"},
+                {"name": "http-80", "port": 80, "protocol": "HTTP"},
+                {
+                    "name": "https-443", "port": 443, "protocol": "HTTPS",
+                    "tls": {
+                        "mode": "Terminate",
+                        "certificateRefs": [
+                            {
+                                "group": "",
+                                "kind": "Secret",
+                                "name": "drycc-tls",
+                            },
+                        ],
+                    },
+                },
+            ],
         },
     }
 
 
-def listenerset_doc(mode):
-    listeners = [
-        {"name": "http-80-e2e-echo", "port": 80, "protocol": "HTTP",
-         "hostname": "echo.example.test"},
-    ]
-    if mode == "cert-manager":
-        listeners.append({
-            "name": "https-443-e2e-echo", "port": 443, "protocol": "HTTPS",
-            "hostname": "echo.example.test",
-            "tls": {
-                "mode": "Terminate",
-                "certificateRefs": [
-                    {"group": "", "kind": "Secret", "name": "drycc-auto-tls"},
-                ],
-            },
-        })
+def listenerset_doc():
     return {
         "apiVersion": "gateway.networking.k8s.io/v1",
         "kind": "ListenerSet",
@@ -128,33 +115,72 @@ def listenerset_doc(mode):
                 "kind": "Gateway",
                 "name": "drycc-gateway",
             },
-            "listeners": listeners,
+            "listeners": [
+                {
+                    "name": "http-80-e2e-echo", "port": 80, "protocol": "HTTP",
+                    "hostname": "echo.example.test",
+                },
+                {
+                    "name": "https-443-e2e-echo", "port": 443,
+                    "protocol": "HTTPS",
+                    "hostname": "echo.example.test",
+                    "tls": {
+                        "mode": "Terminate",
+                        "certificateRefs": [
+                            {
+                                "group": "",
+                                "kind": "Secret",
+                                "name": "drycc-tls",
+                            },
+                        ],
+                    },
+                },
+            ],
         },
     }
 
 
-def httproute_doc(mode):
-    parent_refs = [{
-        "group": GATEWAY_GROUP,
-        "kind": "ListenerSet",
-        "name": "drycc-listenerset",
-        "sectionName": "http-80-e2e-echo",
-    }]
-    if mode == "cert-manager":
-        parent_refs.append({
-            "group": GATEWAY_GROUP,
-            "kind": "ListenerSet",
-            "name": "drycc-listenerset",
-            "sectionName": "https-443-e2e-echo",
-        })
+def httproute_doc():
     return {
         "apiVersion": "gateway.networking.k8s.io/v1",
         "kind": "HTTPRoute",
         "metadata": {"name": "e2e-echo"},
         "spec": {
             "hostnames": ["echo.example.test"],
-            "parentRefs": parent_refs,
+            "parentRefs": [{
+                "group": GATEWAY_GROUP,
+                "kind": "ListenerSet",
+                "name": "drycc-listenerset",
+                "sectionName": "https-443-e2e-echo",
+            }],
             "rules": [{"backendRefs": [{"name": "e2e-echo", "port": 8080}]}],
+        },
+    }
+
+
+def redirect_route_doc():
+    return {
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "HTTPRoute",
+        "metadata": {"name": "e2e-echo-https-redirect"},
+        "spec": {
+            "hostnames": ["echo.example.test"],
+            "parentRefs": [{
+                "group": GATEWAY_GROUP,
+                "kind": "ListenerSet",
+                "name": "drycc-listenerset",
+                "sectionName": "http-80-e2e-echo",
+            }],
+            "rules": [{
+                "filters": [{
+                    "type": "RequestRedirect",
+                    "requestRedirect": {
+                        "port": 443,
+                        "scheme": "https",
+                        "statusCode": 301,
+                    },
+                }],
+            }],
         },
     }
 
@@ -180,29 +206,41 @@ def certificate_doc():
     return {
         "apiVersion": "cert-manager.io/v1",
         "kind": "Certificate",
-        "metadata": {"name": "drycc-auto-tls"},
+        "metadata": {"name": "drycc-tls"},
         "spec": {
             "dnsNames": ["echo.example.test"],
             "issuerRef": {"kind": "Issuer", "name": "drycc-issuer"},
-            "secretName": "drycc-auto-tls",
+            "secretName": "drycc-tls",
         },
     }
 
 
-def issuer_doc():
+def issuer_doc(mode):
+    if mode == "acme":
+        return {
+            "apiVersion": "cert-manager.io/v1",
+            "kind": "Issuer",
+            "metadata": {"name": "drycc-issuer"},
+            "spec": {"acme": {"server": "https://acme.example.test/directory"}},
+        }
     return {
         "apiVersion": "cert-manager.io/v1",
         "kind": "Issuer",
         "metadata": {"name": "drycc-issuer"},
-        "spec": {"acme": {"server": "https://acme.example.test/directory"}},
+        "spec": {"selfSigned": {}},
     }
 
 
 def render_docs(mode):
-    docs = [gateway_doc(mode), listenerset_doc(mode),
-            httproute_doc(mode), tcproute_doc()]
-    if mode == "cert-manager":
-        docs += [certificate_doc(), issuer_doc()]
+    docs = [
+        gateway_doc(),
+        listenerset_doc(),
+        httproute_doc(),
+        redirect_route_doc(),
+        tcproute_doc(),
+    ]
+    if mode != "external":
+        docs += [certificate_doc(), issuer_doc(mode)]
     return docs
 
 
@@ -215,70 +253,143 @@ class CheckRenderTests(unittest.TestCase):
         return render_assertions.check_render(
             mode, "\n---\n".join(to_yaml(doc) for doc in docs))
 
-    def test_valid_default_render_passes(self):
-        self.assertEqual(self.check("default", render_docs("default")), [])
-
-    def test_valid_cert_manager_render_passes(self):
+    def test_valid_self_signed_render_passes(self):
         self.assertEqual(
-            self.check("cert-manager", render_docs("cert-manager")), [])
+            self.check("self-signed", render_docs("self-signed")), [])
+
+    def test_valid_acme_render_passes(self):
+        self.assertEqual(self.check("acme", render_docs("acme")), [])
+
+    def test_valid_external_render_passes(self):
+        self.assertEqual(
+            self.check("external", render_docs("external")), [])
 
     def test_bad_route_api_version_is_a_violation(self):
-        docs = render_docs("default")
+        docs = render_docs("self-signed")
         for doc in docs:
             if doc["kind"] == "HTTPRoute":
                 doc["apiVersion"] = "gateway.networking.k8s.io/v1beta1"
-        violations = self.check("default", docs)
+        violations = self.check("self-signed", docs)
         self.assertTrue(violations)
         self.assertTrue(any("apiVersion" in v for v in violations), violations)
 
     def test_listenerset_missing_parent_ref_is_a_violation(self):
-        docs = render_docs("default")
+        docs = render_docs("self-signed")
         for doc in docs:
             if doc["kind"] == "ListenerSet":
                 del doc["spec"]["parentRef"]
-        violations = self.check("default", docs)
+        violations = self.check("self-signed", docs)
         self.assertTrue(violations)
         self.assertTrue(any("parentRef" in v for v in violations), violations)
 
-    def test_httproute_wrong_section_name_is_a_violation(self):
-        docs = render_docs("default")
+    def test_service_route_attached_to_http_is_a_violation(self):
+        docs = render_docs("self-signed")
         for doc in docs:
-            if doc["kind"] == "HTTPRoute":
-                doc["spec"]["parentRefs"][0]["sectionName"] = "http-80-wrong"
-        violations = self.check("default", docs)
+            if doc["kind"] == "HTTPRoute" and doc["metadata"]["name"] == "e2e-echo":
+                doc["spec"]["parentRefs"][0]["sectionName"] = "http-80-e2e-echo"
+        violations = self.check("self-signed", docs)
         self.assertTrue(violations)
         self.assertTrue(any("sectionName" in v for v in violations), violations)
 
-    def test_httproute_missing_section_name_is_a_violation(self):
-        docs = render_docs("default")
+    def test_service_route_missing_section_name_is_a_violation(self):
+        docs = render_docs("self-signed")
         for doc in docs:
-            if doc["kind"] == "HTTPRoute":
+            if doc["kind"] == "HTTPRoute" and doc["metadata"]["name"] == "e2e-echo":
                 del doc["spec"]["parentRefs"][0]["sectionName"]
-        violations = self.check("default", docs)
+        violations = self.check("self-signed", docs)
         self.assertTrue(violations)
         self.assertTrue(any("sectionName" in v for v in violations), violations)
 
-    def test_cert_manager_render_missing_certificate_is_a_violation(self):
-        docs = [doc for doc in render_docs("cert-manager")
+    def test_missing_redirect_route_is_a_violation(self):
+        docs = [doc for doc in render_docs("self-signed")
+                if doc["metadata"]["name"] != "e2e-echo-https-redirect"]
+        violations = self.check("self-signed", docs)
+        self.assertTrue(violations)
+        self.assertTrue(
+            any("https-redirect" in v for v in violations), violations)
+
+    def test_redirect_route_with_backend_refs_is_a_violation(self):
+        docs = render_docs("self-signed")
+        for doc in docs:
+            if doc["metadata"]["name"] == "e2e-echo-https-redirect":
+                doc["spec"]["rules"][0]["backendRefs"] = [
+                    {"name": "e2e-echo", "port": 8080},
+                ]
+        violations = self.check("self-signed", docs)
+        self.assertTrue(violations)
+        self.assertTrue(any("backendRefs" in v for v in violations), violations)
+
+    def test_redirect_route_wrong_section_name_is_a_violation(self):
+        docs = render_docs("self-signed")
+        for doc in docs:
+            if doc["metadata"]["name"] == "e2e-echo-https-redirect":
+                doc["spec"]["parentRefs"][0]["sectionName"] = "https-443-e2e-echo"
+        violations = self.check("self-signed", docs)
+        self.assertTrue(violations)
+        self.assertTrue(any("sectionName" in v for v in violations), violations)
+
+    def test_redirect_route_missing_redirect_filter_is_a_violation(self):
+        docs = render_docs("self-signed")
+        for doc in docs:
+            if doc["metadata"]["name"] == "e2e-echo-https-redirect":
+                doc["spec"]["rules"] = [{}]
+        violations = self.check("self-signed", docs)
+        self.assertTrue(violations)
+        self.assertTrue(
+            any("RequestRedirect" in v for v in violations), violations)
+
+    def test_redirect_route_wrong_scheme_is_a_violation(self):
+        docs = render_docs("self-signed")
+        for doc in docs:
+            if doc["metadata"]["name"] == "e2e-echo-https-redirect":
+                doc["spec"]["rules"][0]["filters"][0]["requestRedirect"][
+                    "scheme"] = "http"
+        violations = self.check("self-signed", docs)
+        self.assertTrue(violations)
+        self.assertTrue(any("scheme" in v for v in violations), violations)
+
+    def test_certificate_missing_is_a_violation(self):
+        docs = [doc for doc in render_docs("self-signed")
                 if doc["kind"] != "Certificate"]
-        violations = self.check("cert-manager", docs)
+        violations = self.check("self-signed", docs)
         self.assertTrue(violations)
         self.assertTrue(any("Certificate" in v for v in violations), violations)
 
-    def test_default_render_with_certificate_is_a_violation(self):
-        docs = render_docs("default") + [certificate_doc(), issuer_doc()]
-        violations = self.check("default", docs)
+    def test_acme_issuer_in_self_signed_mode_is_a_violation(self):
+        docs = render_docs("self-signed")
+        for doc in docs:
+            if doc["kind"] == "Issuer":
+                doc["spec"] = {"acme": {"server": "https://x/directory"}}
+        violations = self.check("self-signed", docs)
         self.assertTrue(violations)
+        self.assertTrue(any("selfSigned" in v for v in violations), violations)
 
-    def test_cert_manager_render_missing_https_listener_is_a_violation(self):
-        docs = render_docs("cert-manager")
+    def test_external_mode_with_certificate_is_a_violation(self):
+        docs = render_docs("external") + [certificate_doc(), issuer_doc("self-signed")]
+        violations = self.check("external", docs)
+        self.assertTrue(violations)
+        self.assertTrue(
+            any("must not render cert-manager resources" in v
+                for v in violations), violations)
+
+    def test_self_signed_issuer_in_acme_mode_is_a_violation(self):
+        docs = render_docs("acme")
+        for doc in docs:
+            if doc["kind"] == "Issuer":
+                doc["spec"] = {"selfSigned": {}}
+        violations = self.check("acme", docs)
+        self.assertTrue(violations)
+        self.assertTrue(any("acme" in v for v in violations), violations)
+
+    def test_missing_gateway_https_listener_is_a_violation(self):
+        docs = render_docs("self-signed")
         for doc in docs:
             if doc["kind"] == "Gateway":
                 doc["spec"]["listeners"] = [
                     listener for listener in doc["spec"]["listeners"]
                     if listener["name"] != "https-443"
                 ]
-        violations = self.check("cert-manager", docs)
+        violations = self.check("self-signed", docs)
         self.assertTrue(violations)
 
     def gateway_https_listener(self, docs):
@@ -290,34 +401,25 @@ class CheckRenderTests(unittest.TestCase):
         self.fail("no Gateway https-443 listener in fixture")
 
     def test_gateway_https_listener_missing_tls_is_a_violation(self):
-        docs = render_docs("cert-manager")
+        docs = render_docs("self-signed")
         del self.gateway_https_listener(docs)["tls"]
-        violations = self.check("cert-manager", docs)
+        violations = self.check("self-signed", docs)
         self.assertTrue(violations)
         self.assertTrue(
             any("Gateway/" in v and "https-443" in v and "tls" in v
                 for v in violations), violations)
 
     def test_gateway_https_listener_wrong_cert_ref_is_a_violation(self):
-        docs = render_docs("cert-manager")
+        docs = render_docs("self-signed")
         listener = self.gateway_https_listener(docs)
         listener["tls"]["certificateRefs"] = [
             {"group": "", "kind": "Secret", "name": "wrong-secret"},
         ]
-        violations = self.check("cert-manager", docs)
+        violations = self.check("self-signed", docs)
         self.assertTrue(violations)
         self.assertTrue(
             any("Gateway/" in v and "certificateRefs" in v
-                and "drycc-auto-tls" in v for v in violations), violations)
-
-    def test_gateway_https_listener_wrong_tls_mode_is_a_violation(self):
-        docs = render_docs("cert-manager")
-        self.gateway_https_listener(docs)["tls"]["mode"] = "Passthrough"
-        violations = self.check("cert-manager", docs)
-        self.assertTrue(violations)
-        self.assertTrue(
-            any("Gateway/" in v and "tls.mode" in v for v in violations),
-            violations)
+                and "drycc-tls" in v for v in violations), violations)
 
 
 class CommandLineTests(unittest.TestCase):
@@ -334,16 +436,16 @@ class CommandLineTests(unittest.TestCase):
             Path(path).unlink()
 
     def test_valid_render_exits_zero(self):
-        result = self.run_script("default", render_yaml("default"))
+        result = self.run_script("self-signed", render_yaml("self-signed"))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_broken_render_exits_one_with_one_violation_per_line(self):
-        docs = render_docs("default")
+        docs = render_docs("self-signed")
         for doc in docs:
             if doc["kind"] == "HTTPRoute":
                 doc["apiVersion"] = "gateway.networking.k8s.io/v1beta1"
         text = "\n---\n".join(to_yaml(doc) for doc in docs)
-        result = self.run_script("default", text)
+        result = self.run_script("self-signed", text)
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         lines = [line for line in result.stdout.splitlines() if line.strip()]
         self.assertTrue(lines)

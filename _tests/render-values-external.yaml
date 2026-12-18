@@ -1,0 +1,22 @@
+# Values for the static render gate with an operator-provided certificate:
+# the chart renders no Issuer/Certificate but keeps the https listeners
+# referencing the pre-created drycc-tls Secret.
+gatewayClass: eg
+
+global:
+  platformDomain: example.test
+  certificateIssuer: external
+
+apps:
+- name: e2e-echo
+  hostname: echo.example.test
+  protocol: HTTP
+  services:
+  - name: e2e-echo
+    port: 8080
+- name: e2e-tcp
+  port: 9000
+  protocol: TCP
+  services:
+  - name: e2e-tcp
+    port: 9000

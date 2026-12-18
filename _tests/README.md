@@ -6,14 +6,26 @@
 for two values sets and asserts the Gateway API wiring with
 `render-assertions.py`:
 
-- `render-values.yaml` (default mode): `gatewayClass: eg`, one HTTP app
-  (`e2e-echo`, hostname `echo.example.test`) and one TCP app (`e2e-tcp`,
-  port 9000), cert-manager disabled.
-- `render-values-tls.yaml` (cert-manager mode): the same apps with
-  `global.certManagerEnabled: true`. The Gateway-level `https-443` listener
-  must carry `tls.mode: Terminate` with a `drycc-auto-tls` certificateRef
-  (an HTTPS listener without TLS is marked Invalid per-listener by Envoy
-  Gateway); in default mode the listener must not render at all.
+- `render-values.yaml` (self-signed mode, the default): `gatewayClass: eg`,
+  one HTTP app (`e2e-echo`, hostname `echo.example.test`) and one TCP app
+  (`e2e-tcp`, port 9000), `global.certificateIssuer: selfSigned`. Both the
+  Gateway-level and the ListenerSet `https-443` listeners render
+  unconditionally and must carry `tls.mode: Terminate` with a
+  `drycc-tls` certificateRef (an HTTPS listener without TLS is marked
+  Invalid per-listener by Envoy Gateway). The Issuer must render
+  `selfSigned: {}` and no `acme` block.
+- `render-values-tls.yaml` (ACME mode): the same apps with
+  `global.certificateIssuer: acme`; the Issuer must render the ACME block
+  and no `selfSigned`. Both modes assert one service HTTPRoute per app on
+  the `https-443-<app>` listener (with backendRefs) plus an
+  `<app>-https-redirect` HTTPRoute on the `http-80-<app>` listener carrying
+  `RequestRedirect {scheme: https, port: 443, statusCode: 301}` and no
+  backendRefs. An unknown `certificateIssuer` value must fail rendering.
+- `render-values-external.yaml` (external mode): the same apps with
+  `global.certificateIssuer: external`. The chart renders no Issuer or
+  Certificate, keeps the `https-443` listeners referencing the pre-created
+  `drycc-tls` Secret, and an operator-provided certificate satisfies
+  the listener.
 
 ### Python dependency
 
@@ -35,7 +47,7 @@ The unit tests alone (standard library only):
 python3 -m unittest _tests/test_render_assertions.py -v
 ```
 
-`render-assertions.py --mode default|cert-manager <rendered.yaml>` prints
+`render-assertions.py --mode self-signed|acme|external <rendered.yaml>` prints
 one violation per line and exits 1 if any assertion fails.
 
 ## E2E harness (kind)
@@ -44,12 +56,18 @@ one violation per line and exits 1 if any assertion fails.
 shared helpers (`log`, `warn`, `fail`, `require_cmd`, `wait_for`,
 `e2e_cluster_name`, `setup_kind`, `cleanup`, `dump_diagnostics`, the
 Envoy Gateway install helpers, and the Gateway API status check steps),
-mirroring the Passport/Controller harness conventions. The core profile
-runs `install`, `programming`, then `http-routing`; the extended profile
-appends `upgrade` (route add/remove idempotency) then `tls` (cert-manager
-issuance and HTTPS routing). `upgrade` runs before `tls` so the chart
-upgrades it performs (cert-manager off) never revert the test-only
-selfSigned Issuer the `tls` scenario substitutes.
+mirroring the Passport/Controller harness conventions. The chart always
+serves HTTPS: port 443 carries the platform certificate (self-signed by
+default, ACME when selected) and port 80 only redirects to HTTPS and
+carries ACME challenges. Core covers the install (including cert-manager,
+which reconciles the chart's Issuer and Certificate), Gateway API
+programming, and HTTP-to-HTTPS plus HTTPS routing; the extended profile
+appends `upgrade` (route add/remove idempotency), `tls` (the ACME issuer
+wiring; kind substitutes a test-only selfSigned Issuer because it has no
+public ingress), then `external` (an operator-provided certificate; the chart
+manages no Issuer or Certificate). `upgrade` runs before `tls` so its chart
+upgrades never revert the test-only Issuer, and `external` runs last because
+it replaces the chart-managed certificate with an unmanaged one.
 
 The `install` scenario matches Workflow `install_gateway`:
 
@@ -67,10 +85,15 @@ The `install` scenario matches Workflow `install_gateway`:
    applied **before** the GatewayClass: EG v1.10.0 evaluates
    `parametersRef` only on GatewayClass events, so a GatewayClass created
    first can stick at `Accepted=False` (`InvalidParameters`).
-4. Preload the managed Envoy data-plane image, then install
-   `charts/gateway` with `_tests/values.yaml` (one HTTP app
-   `e2e-echo`, hostname `echo.example.test`) into `drycc-gateway`.
-5. Preload the pinned `hashicorp/http-echo:0.2.3` image into kind and apply
+4. Install cert-manager with `crds.enabled=true` and
+   `config.gatewayAPI.enabled=true` before the chart: the chart always
+   renders `Certificate/drycc-tls` and `Issuer/drycc-issuer`, and the
+   self-signed Issuer must reconcile for the HTTPS listener to program.
+5. Preload the managed Envoy data-plane image, then install
+   `charts/gateway` with `_tests/values.yaml` (one HTTP app `e2e-echo`,
+   hostname `echo.example.test`, `certificateIssuer: selfSigned`) into
+   `drycc-gateway`.
+6. Preload the pinned `hashicorp/http-echo:0.2.3` image into kind and apply
    `_tests/echo.yaml` (Deployment/Service `e2e-echo:8080` in
    `drycc-gateway`, matching the chart's namespace-local `backendRefs`).
 
@@ -84,28 +107,35 @@ to the docker CLI even under the podman provider.
 
 The `programming` scenario asserts, with bounded 300s condition waits and
 no fixed sleeps: `GatewayClass/eg` Accepted; `Gateway/drycc-gateway`
-Accepted and Programmed; `ListenerSet/drycc-listenerset` Accepted with the
-`http-80-e2e-echo` listener; `HTTPRoute/e2e-echo` parents all Accepted and
+Accepted and Programmed; `Certificate/drycc-tls` Ready with the
+`drycc-tls` Secret carrying `tls.crt`/`tls.key`;
+`ListenerSet/drycc-listenerset` Accepted with both the `http-80-e2e-echo`
+and `https-443-e2e-echo` listeners; the Gateway-level `https-443` listener
+and the ListenerSet's `https-443-e2e-echo` listener Programmed with
+attached routes; `HTTPRoute/e2e-echo` on the HTTPS listener and
+`HTTPRoute/e2e-echo-https-redirect` on the HTTP listener Accepted and
 ResolvedRefs; and the Envoy data-plane Deployment/Service (discovered by
 the `gateway.envoyproxy.io/owning-gateway-name=drycc-gateway` label) Ready.
 
-The `http-routing` scenario sends real HTTP through the Envoy data plane.
-`envoy_service` discovers the data-plane Service by the
+The `http-routing` scenario sends real traffic through the Envoy data
+plane. `envoy_service` discovers the data-plane Service by the
 `gateway.envoyproxy.io/owning-gateway-name=drycc-gateway` label in
 `drycc-gateway` (it fails loudly, naming them, if zero or multiple Services
 match, and fails with the captured stderr when kubectl itself fails).
-`port_forward_envoy` forwards `18080:80` to that ClusterIP Service
-in the background (no MetalLB in kind), records the PID for `cleanup`, and
-waits until `/` responds. The forward is restartable: a rollout can kill it,
-so `restart_port_forward` kills/reaps the old PID and starts a fresh forward
-before the assertions retry. The positive request
-`curl -fsS -H 'Host: echo.example.test' http://127.0.0.1:18080/` must return
-the exact body the echo backend was started with — read from the `-text`
-argument in `_tests/echo.yaml` (`echo_expected_text`), not a hardcoded copy
-and not merely HTTP 200. The negative request with an unknown Host
-(`nope.example.test`) must return `404`
-(`curl -s -o /dev/null -w '%{http_code}'`); any other code fails with the
-code and response body.
+`port_forward_envoy` forwards `18080:80` to that ClusterIP Service in the
+background (no MetalLB in kind), records the PID for `cleanup`, and waits
+until `/` responds; the forward is restartable because a rollout can kill
+it. Plaintext traffic must **not** reach a backend: the request
+`curl -H 'Host: echo.example.test' http://127.0.0.1:18080/` must return
+`301` with a `Location` on `https://echo.example.test/`
+(`assert_http_redirects_to_https`), and an unknown Host
+(`nope.example.test`) must return `404` (`assert_http_404`). The scenario
+then switches to the TLS forward and `assert_https_body` requires
+`curl -fsSk --resolve echo.example.test:18443:127.0.0.1
+https://echo.example.test:18443/` to return the exact body the echo
+backend was started with — read from the `-text` argument in
+`_tests/echo.yaml` (`echo_expected_text`), not a hardcoded copy and not
+merely HTTP 200.
 
 The `upgrade` scenario (extended profile) asserts route add/remove
 idempotency. It is self-contained: the base install helpers are idempotent,
@@ -117,35 +147,39 @@ scenarios. It installs the base chart plus a second echo backend
 1. **Add**: `upgrade_chart` runs `helm upgrade --install gateway
    charts/gateway -f _tests/values-upgrade.yaml --wait --timeout 10m`.
    `values-upgrade.yaml` keeps `e2e-echo` and adds `e2e-echo-2` (HTTP,
-   `echo2.example.test`), with `global.certManagerEnabled: false`. Bounded
+   `echo2.example.test`), with `certificateIssuer: selfSigned`. Bounded
    waits assert the Gateway stays Accepted/Programmed
-   (`wait_gateway_programmed`) and `HTTPRoute/e2e-echo-2` parents are all
-   Accepted/ResolvedRefs (`httproute_parents_ready e2e-echo-2`). Live traffic
-   through the Envoy forward must return `e2e-echo-2` for
-   `Host: echo2.example.test` and still return `e2e-echo` for the surviving
-   app (`assert_http_body`).
+   (`wait_gateway_programmed`), the Certificate stays Ready, and the
+   service and redirect routes of both apps are Accepted/ResolvedRefs
+   (`httproute_parents_ready`, `httproute_redirect_parent_ready`). Live
+   traffic through the Envoy forwards must return `301` for
+   `Host: echo2.example.test` and the surviving app on port 80
+   (`assert_http_redirects_to_https`) and the exact `e2e-echo-2` /
+   `e2e-echo` bodies over TLS (`assert_https_body`).
 2. **Remove**: `upgrade_chart` runs the same upgrade with `_tests/values.yaml`
    (the second app dropped). Bounded waits assert `HTTPRoute/e2e-echo-2` is
    gone (`httproute_absent`, true only on NotFound), the Gateway stays
    Programmed, and the surviving `HTTPRoute/e2e-echo` is still
    Accepted/ResolvedRefs and carries the chart's `release=gateway` label
    (`httproute_owned_by_release`) — the ownership half of the idempotency
-   check. Live traffic must still return `e2e-echo`, and the removed
-   `Host: echo2.example.test` must now 404 (`assert_http_404`), proving the
-   route is gone from the data plane, not just the API.
+   check. Live traffic must still redirect and return `e2e-echo` over TLS,
+   and the removed `Host: echo2.example.test` must now 404
+   (`assert_http_404`), proving the route is gone from the data plane, not
+   just the API.
 
 Repeating the pair twice proves successive `helm upgrade`s cause no ownership
 or programming regression. The second backend is applied with `kubectl` (not
 Helm), so it persists across rounds; only the chart's HTTPRoute and
 ListenerSet listener are added and removed.
 
-The `tls` scenario (extended profile) asserts cert-manager issuance and live
-HTTPS routing. It is self-contained: the base install helpers
-(`install_gateway_crds`, `install_envoy_gateway`, `install_gateway_class`,
-`install_echo_backend`) are idempotent, so `E2E_ONLY=tls` works on a fresh
-cluster as well as after the core scenarios. The order is fixed by
-dependencies: cert-manager's Gateway API support needs the Gateway API CRDs,
-and the chart's `Certificate`/`Issuer` need cert-manager's CRDs.
+The `tls` scenario (extended profile) locks the ACME issuer wiring and live
+HTTPS routing. The default profile already serves HTTPS with the
+self-signed issuer, so this scenario selects `certificateIssuer: acme` and
+substitutes a test-only Issuer. It is self-contained: the base install
+helpers are idempotent, so `E2E_ONLY=tls` works on a fresh cluster as well
+as after the core scenarios. The order is fixed by dependencies:
+cert-manager's Gateway API support needs the Gateway API CRDs, and the
+chart's `Certificate`/`Issuer` need cert-manager's CRDs.
 
 1. `install_cert_manager` preloads the cert-manager controller, webhook,
    cainjector, and startupapicheck images into kind (the chart runs a
@@ -155,31 +189,44 @@ and the chart's `Certificate`/`Issuer` need cert-manager's CRDs.
    (`ControllerConfiguration.gatewayAPI`) only exists from cert-manager
    v1.21.0; older releases spell the toggle `enableGatewayAPI`.
 2. `install_chart_tls` installs `charts/gateway` with `_tests/values-tls.yaml`
-   (the same echo app as `values.yaml` but `global.certManagerEnabled: true`),
-   adding the `https-443` listeners, `Certificate/drycc-auto-tls`, and
-   `Issuer/drycc-issuer`.
-3. `use_test_issuer` is a **test-only** substitution: the chart ships an ACME
-   (Let's Encrypt HTTP01) Issuer, but a kind cluster has no public ingress and
-   can never satisfy HTTP01. It deletes the chart's `Issuer/drycc-issuer` (and
+   (the same echo app as `values.yaml` but `certificateIssuer: acme`), so
+   the chart renders the ACME `Issuer/drycc-issuer`; the listeners and
+   `Certificate/drycc-tls` are part of every install now.
+3. `use_test_issuer` is a **test-only** substitution: in ACME mode the
+   chart ships an ACME (Let's Encrypt HTTP01) Issuer, but a kind cluster has
+   no public ingress and can never satisfy HTTP01. It deletes the chart's `Issuer/drycc-issuer` (and
    any ACME `CertificateRequest`/`Order` already started) and recreates a
    `selfSigned` Issuer under the same name, so the Certificate issues
    immediately. The chart's production defaults are unchanged; a later helm
    upgrade re-creates the ACME Issuer, so the scenario re-runs this after any
    chart (re)install.
-4. Bounded waits assert `Certificate/drycc-auto-tls` `Ready=True`, the
-   `drycc-auto-tls` Secret carries `tls.crt`/`tls.key`, the Gateway stays
+4. Bounded waits assert `Certificate/drycc-tls` `Ready=True`, the
+   `drycc-tls` Secret carries `tls.crt`/`tls.key`, the Gateway stays
    Accepted/Programmed, the Gateway-level `https-443` listener is
    Programmed (`gateway_https_listener_programmed`), the ListenerSet's
    `https-443-e2e-echo` listener is Programmed with attached routes, and
-   the echo HTTPRoute's `https-443-e2e-echo` parent is Accepted/ResolvedRefs.
-   Both HTTPS listeners carry the `drycc-auto-tls` certificateRef; the
-   ListenerSet's hostname-specific listener is the serving entry point the
-   live HTTPS request exercises.
-5. `port_forward_envoy_tls` forwards `18443:443` to the data-plane ClusterIP
-   Service (replacing the HTTP forward), and
+   the echo HTTPRoute's `https-443-e2e-echo` parent and the
+   `e2e-echo-https-redirect` route's `http-80-e2e-echo` parent are
+   Accepted/ResolvedRefs. Both HTTPS listeners carry the
+   `drycc-tls` certificateRef; the ListenerSet's hostname-specific
+   listener is the serving entry point the live HTTPS request exercises.
+5. The port-80 forward must answer `301` to HTTPS
+   (`assert_http_redirects_to_https`); `port_forward_envoy_tls` then
+   forwards `18443:443` to the data-plane ClusterIP Service (replacing the
+   HTTP forward), and `assert_https_body` requires
    `curl -fsSk --resolve echo.example.test:18443:127.0.0.1
-   https://echo.example.test:18443/` must return the exact echo body
+   https://echo.example.test:18443/` to return the exact echo body
    (`echo_expected_text`). `-k` accepts the test-only selfSigned certificate.
+
+The `external` scenario (extended profile, last) locks the
+operator-provided certificate mode. The chart installs with
+`certificateIssuer: external`, which renders no Issuer or Certificate; the
+harness then issues `Certificate/drycc-tls` through a same-namespace
+self-signed Issuer, so the listeners resolve the secret without the chart
+owning it. Bounded waits assert the Certificate is Ready, the Secret carries
+both PEM fields, the chart-owned `Issuer/drycc-issuer` is absent, both HTTPS
+listeners and both routes are Programmed/Accepted, and live traffic returns
+the 301 redirect and the exact HTTPS echo body.
 
 ### Prerequisites
 
@@ -234,8 +281,9 @@ Environment:
   digest: `podman save` rewrites the image manifest, so a digest-pinned
   reference can never resolve from a preloaded archive. Override it
   together with `ENVOY_GATEWAY_VERSION`.
-- `CERT_MANAGER_VERSION` — cert-manager chart release for the `tls` scenario
-  (default `v1.21.3`; `config.gatewayAPI.enabled` requires v1.21+).
+- `CERT_MANAGER_VERSION` — cert-manager chart release installed in every
+  profile and used by the `tls` scenario (default `v1.21.3`;
+  `config.gatewayAPI.enabled` requires v1.21+).
 - `CM_CHARTS_URL` — OCI registry for the cert-manager chart (default
   `oci://quay.io/jetstack/charts`). Override like `EG_CHARTS_URL` when the
   upstream registry is unreachable.
@@ -282,7 +330,9 @@ forward and HTTP-forward replacement), the upgrade helpers
 `httproute_parents_ready`, `httproute_absent` NotFound-only deletion,
 `httproute_owned_by_release` release-label ownership,
 `gateway_accepted_programmed`/`wait_gateway_programmed`, and the
-`assert_http_body`/`assert_http_404` traffic checks), and the orchestrator
+`assert_http_redirects_to_https` 301 handling, `assert_https_body` exact
+body handling, `httproute_redirect_parent_ready`, and
+`assert_http_404` traffic checks), and the orchestrator
 `--list`/unknown-scenario behavior.
 
 ## Woodpecker pipelines
@@ -321,21 +371,21 @@ Publication is intentionally gated on **both** agents passing their gates
 
 ## Verification evidence
 
-Recorded on **2026-12-06** at commit **`e60b070`** (branch `feat/gateway-e2e`),
-on a rootless podman host (16 CPUs, ~60 GiB RAM, cgroup v2). Each e2e run
-created a fresh per-run kind cluster, deleted by the harness afterwards.
+Recorded on **2026-12-18** on branch **`feat/all-https-tls`** (this commit),
+on a rootless podman host (cgroup v2). Each e2e run created a fresh per-run
+kind cluster, deleted by the harness afterwards.
 
 Commands and results:
 
 | Command | Result |
 |---|---|
-| `_tests/test-render.sh` | PASS (10 unit tests; default + cert-manager render assertions) |
-| `PROFILE=core _tests/gateway-e2e.sh` | PASS (`install`, `programming`, `http-routing`); exit 0, 72 s wall |
-| `PROFILE=extended _tests/gateway-e2e.sh` | PASS (`install`, `programming`, `http-routing`, `upgrade`, `tls`); exit 0, 132 s wall |
+| `_tests/test-render.sh` | PASS (19 unit tests; self-signed + ACME render assertions, unknown issuer rejected) |
+| `PROFILE=core _tests/gateway-e2e.sh` | PASS (`install`, `programming`, `http-routing`: self-signed Certificate Ready, HTTP 301 to HTTPS, HTTPS body) |
+| `PROFILE=extended _tests/gateway-e2e.sh` | PASS (adds `upgrade`, `tls`: Certificate stays Ready across upgrades, ACME issuer wiring with the test-only Issuer) |
 
-Both e2e runs were invoked with `PATH=/tmp/opencode/bin:$PATH` and
-`KIND_EXPERIMENTAL_PROVIDER=podman`; no image or chart registry overrides
-were needed (upstream docker.io and quay.io OCI pulls worked from the host).
+Both e2e runs used rootless podman (`KIND_EXPERIMENTAL_PROVIDER=podman`)
+and the host's kind/helm; no image or chart registry overrides were needed
+(upstream docker.io and quay.io OCI pulls worked from the host).
 
 Versions observed:
 
@@ -372,7 +422,7 @@ captured live Gateway/ListenerSet status showing the Gateway-level
 `https-443` listener `Programmed=False` (reason `Invalid`, no TLS block)
 while the ListenerSet HTTPS listener served TLS; that run's cluster was
 deleted afterwards. The follow-up fix gives the Gateway-level listener the
-same `drycc-auto-tls` certificateRef, and the `tls` scenario now asserts
+same `drycc-tls` certificateRef, and the `tls` scenario now asserts
 that listener is Programmed (design §11).
 
 ### Follow-up hardening evidence

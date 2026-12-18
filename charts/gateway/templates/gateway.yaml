@@ -2,7 +2,7 @@ apiVersion: gateway.networking.k8s.io/v1
 kind: Gateway
 metadata:
   name: drycc-gateway
-  {{- if .Values.global.certManagerEnabled }}
+  {{- if ne .Values.global.certificateIssuer "external" }}
   annotations:
     cert-manager.io/issuer: drycc-issuer
   {{- end }}
@@ -11,6 +11,8 @@ spec:
   allowedListeners:
     namespaces:
       from: All
+  # Port 80 exists for ACME HTTP-01 challenges and for the per-app redirect
+  # routes that send plaintext traffic to HTTPS.
   listeners:
   {{- range $app := .Values.apps }}
   {{- if not (eq $app.protocol "HTTP") }}
@@ -28,7 +30,6 @@ spec:
     allowedRoutes:
       namespaces:
         from: All
-  {{- if .Values.global.certManagerEnabled }}
   - name: https-443
     port: 443
     protocol: HTTPS
@@ -40,5 +41,4 @@ spec:
       certificateRefs:
       - group: ""
         kind: Secret
-        name: drycc-auto-tls
-  {{- end }}
+        name: drycc-tls

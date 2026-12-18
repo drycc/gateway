@@ -1,8 +1,8 @@
-{{- if .Values.global.certManagerEnabled}}
+{{- if ne .Values.global.certificateIssuer "external" }}
 apiVersion: cert-manager.io/v1
 kind: Certificate
 metadata:
-  name: drycc-auto-tls
+  name: drycc-tls
 spec:
   dnsNames:
   {{- range $app := .Values.apps }}
@@ -15,5 +15,5 @@ spec:
     name: drycc-issuer
   privateKey:
     rotationPolicy: Always
-  secretName: drycc-auto-tls
+  secretName: drycc-tls
 {{- end }}

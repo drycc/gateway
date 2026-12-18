@@ -44,7 +44,8 @@
 #     httproute_parents_ready is parameterized by route name; httproute_absent
 #     distinguishes NotFound from present/other errors; httproute_owned_by_release
 #     checks the chart release label; gateway_accepted_programmed and
-#     wait_gateway_programmed; assert_http_body/assert_http_404 routing checks.
+#     wait_gateway_programmed; assert_http_redirects_to_https/assert_https_body/assert_http_404 routing
+#     checks.
 
 # The tests deliberately set CLUSTER/KUBECONFIG/E2E_*/PATH/FAKE_* inside
 # subshells for isolation; the sourced library (cleanup/setup_kind) reads
@@ -813,7 +814,13 @@ EOF
 #!/usr/bin/env bash
 printf 'curl %s\n' "\$*" >> "$dir/curl.log"
 if [ -n "\${FAKE_CURL_EXIT:-}" ]; then exit "\$FAKE_CURL_EXIT"; fi
-[ -s "$dir/pf-ready" ] && exit 0
+if [ -s "$dir/pf-ready" ] || [ "\${FAKE_CURL_IGNORE_READY:-0}" = "1" ]; then
+  case "\$*" in
+    *redirect_url*) printf '%s' "\${FAKE_CURL_REDIRECT:-301 https://echo.example.test/}" ;;
+    *) printf '%s' "\${FAKE_CURL_BODY:-}" ;;
+  esac
+  exit 0
+fi
 exit 7
 EOF
   chmod +x "$dir/kubectl" "$dir/curl"
@@ -1033,7 +1040,7 @@ use_test_issuer_replaces_acme_with_selfsigned() {
     use_test_issuer
   ) > /dev/null 2>&1 || return 1
   grep -q '^kubectl -n drycc-gateway delete issuer drycc-issuer --ignore-not-found$' "$dir/kubectl.log" || return 1
-  grep -q '^kubectl -n drycc-gateway delete certificaterequest,order -l cert-manager.io/certificate-name=drycc-auto-tls --ignore-not-found$' "$dir/kubectl.log" || return 1
+  grep -q '^kubectl -n drycc-gateway delete certificaterequest,order -l cert-manager.io/certificate-name=drycc-tls --ignore-not-found$' "$dir/kubectl.log" || return 1
   grep -q '^kubectl apply -f -$' "$dir/kubectl.log" || return 1
   grep -q 'selfSigned: {}' "$dir/apply-stdin.yaml" || return 1
   grep -q 'name: drycc-issuer' "$dir/apply-stdin.yaml" || return 1
@@ -1162,6 +1169,107 @@ httproute_https_parent_ready_true_and_false() {
   )
 }
 
+# httproute_redirect_parent_ready locks the redirect route: named
+# <app>-https-redirect, attached to the http-80-<app> listener with both
+# Accepted and ResolvedRefs.
+httproute_redirect_parent_ready_true_and_false() {
+  local dir="$TEST_TMP/tls-route-redirect-parent"
+  make_tls_status_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_HTTPROUTE_JSON='{"status":{"parents":[{"parentRef":{"sectionName":"http-80-e2e-echo"},"conditions":[{"type":"Accepted","status":"True"},{"type":"ResolvedRefs","status":"True"}]}]}}'
+    httproute_redirect_parent_ready || exit 1
+    # The service route's https parent is not the redirect route's parent.
+    export FAKE_HTTPROUTE_JSON='{"status":{"parents":[{"parentRef":{"sectionName":"https-443-e2e-echo"},"conditions":[{"type":"Accepted","status":"True"},{"type":"ResolvedRefs","status":"True"}]}]}}'
+    ! httproute_redirect_parent_ready || exit 1
+    # http parent not Accepted.
+    export FAKE_HTTPROUTE_JSON='{"status":{"parents":[{"parentRef":{"sectionName":"http-80-e2e-echo"},"conditions":[{"type":"Accepted","status":"False"},{"type":"ResolvedRefs","status":"True"}]}]}}'
+    ! httproute_redirect_parent_ready
+  ) || return 1
+  grep -q 'get httproute e2e-echo-https-redirect -o json' "$dir/kubectl.log"
+}
+
+assert_http_redirects_to_https_ok() {
+  local dir="$TEST_TMP/routing-redirect-ok"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
+    CLUSTER=drycc-gateway-e2e-test
+    port_forward_envoy || exit 1
+    export FAKE_CURL_REDIRECT="301 https://echo.example.test/"
+    assert_http_redirects_to_https echo.example.test "unit" || exit 1
+    kill "$PORT_FORWARD_PID" 2> /dev/null
+    wait "$PORT_FORWARD_PID" 2> /dev/null
+    exit 0
+  ) > /dev/null 2>&1 || return 1
+  grep -q 'redirect_url' "$dir/curl.log"
+}
+
+assert_http_redirects_to_https_wrong_code_fails() {
+  local dir="$TEST_TMP/routing-redirect-code"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
+    CLUSTER=drycc-gateway-e2e-test
+    port_forward_envoy || exit 1
+    export FAKE_CURL_REDIRECT="200 "
+    if ( assert_http_redirects_to_https echo.example.test "unit" ) > /dev/null 2>&1; then
+      exit 1
+    fi
+    exit 0
+  ) > /dev/null 2>&1
+}
+
+assert_http_redirects_to_https_wrong_target_fails() {
+  local dir="$TEST_TMP/routing-redirect-target"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
+    CLUSTER=drycc-gateway-e2e-test
+    port_forward_envoy || exit 1
+    export FAKE_CURL_REDIRECT="301 https://wrong.example.test/"
+    if ( assert_http_redirects_to_https echo.example.test "unit" ) > /dev/null 2>&1; then
+      exit 1
+    fi
+    exit 0
+  ) > /dev/null 2>&1
+}
+
+assert_https_body_ok() {
+  local dir="$TEST_TMP/routing-https-body"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
+    CLUSTER=drycc-gateway-e2e-test
+    port_forward_envoy_tls || exit 1
+    export FAKE_CURL_BODY="hello-e2e-body"
+    assert_https_body echo.example.test hello-e2e-body "unit" || exit 1
+    kill "$PORT_FORWARD_PID" 2> /dev/null
+    wait "$PORT_FORWARD_PID" 2> /dev/null
+    exit 0
+  ) > /dev/null 2>&1
+}
+
+assert_https_body_mismatch_fails() {
+  local dir="$TEST_TMP/routing-https-body-bad"
+  make_routing_sandbox "$dir"
+  (
+    export PATH="$dir"
+    export FAKE_ENVOY_SERVICE_NAMES="envoy-drycc-gateway-abc"
+    CLUSTER=drycc-gateway-e2e-test
+    port_forward_envoy_tls || exit 1
+    export FAKE_CURL_BODY="wrong"
+    if ( assert_https_body echo.example.test hello-e2e-body "unit" ) > /dev/null 2>&1; then
+      exit 1
+    fi
+    exit 0
+  ) > /dev/null 2>&1
+}
+
 port_forward_envoy_tls_starts_background_and_waits() {
   local dir="$TEST_TMP/routing-pf-tls"
   make_routing_sandbox "$dir"
@@ -1199,6 +1307,20 @@ port_forward_envoy_tls_replaces_http_forward() {
   [ "$(cat "$dir/killed-after-tls")" -ge 1 ]
 }
 
+install_chart_external_installs_external_values() {
+  local dir="$TEST_TMP/install-chart-external"
+  make_install_sandbox "$dir"
+  (
+    export PATH="$dir"
+    CLUSTER=drycc-gateway-e2e-test
+    REPO_ROOT="$TEST_TMP/fake-repo"
+    install_chart_external
+  ) > /dev/null 2>&1 || return 1
+  grep -q "^helm upgrade --install gateway $TEST_TMP/fake-repo/charts/gateway -n drycc-gateway --create-namespace -f $TEST_TMP/fake-repo/_tests/values-external.yaml$" "$dir/helm.log"
+}
+
+check "install_chart_external installs the chart with values-external.yaml" \
+  install_chart_external_installs_external_values
 check "install_cert_manager preloads its images and installs with Gateway API support" \
   install_cert_manager_preloads_and_installs
 check "install_cert_manager honors CM_CHARTS_URL" \
@@ -1217,6 +1339,18 @@ check "listenerset_https_listener_programmed requires Programmed and attached ro
   listenerset_https_listener_programmed_true_and_false
 check "httproute_https_parent_ready requires the https parent Accepted/ResolvedRefs" \
   httproute_https_parent_ready_true_and_false
+check "httproute_redirect_parent_ready requires the http-80 redirect parent Accepted" \
+  httproute_redirect_parent_ready_true_and_false
+check "assert_http_redirects_to_https accepts a 301 to the same https host" \
+  assert_http_redirects_to_https_ok
+check "assert_http_redirects_to_https rejects a non-301 response" \
+  assert_http_redirects_to_https_wrong_code_fails
+check "assert_http_redirects_to_https rejects a foreign redirect target" \
+  assert_http_redirects_to_https_wrong_target_fails
+check "assert_https_body returns the exact backend body over TLS" \
+  assert_https_body_ok
+check "assert_https_body fails on a body mismatch" \
+  assert_https_body_mismatch_fails
 check "port_forward_envoy_tls forwards 18443:443 in background and waits" \
   port_forward_envoy_tls_starts_background_and_waits
 check "port_forward_envoy_tls replaces an earlier HTTP forward" \
@@ -1439,30 +1573,6 @@ EOF
   chmod +x "$dir/curl"
 }
 
-assert_http_body_matches_and_mismatches() {
-  local dir="$TEST_TMP/assert-body" status
-  make_assert_sandbox "$dir"
-  (
-    export PATH="$dir"
-    PORT_FORWARD_LOCAL_PORT=18080
-    E2E_TMP="$dir"
-    export FAKE_CURL_BODY="e2e-echo-2" FAKE_CURL_EXIT=0
-    assert_http_body echo2.example.test "e2e-echo-2" "ctx"
-  ) > /dev/null 2>&1 || return 1
-  grep -q 'Host: echo2.example.test' "$dir/curl.log" || return 1
-  (
-    export PATH="$dir"
-    PORT_FORWARD_LOCAL_PORT=18080
-    E2E_TMP="$dir"
-    CLUSTER=drycc-gateway-e2e-test
-    KUBECONFIG="$dir/no-such-kubeconfig"
-    export FAKE_CURL_BODY="wrong" FAKE_CURL_EXIT=0
-    assert_http_body echo2.example.test "e2e-echo-2" "ctx"
-  ) > /dev/null 2>&1
-  status=$?
-  [ "$status" -ne 0 ]
-}
-
 assert_http_404_passes_and_fails() {
   local dir="$TEST_TMP/assert-404" status
   make_assert_sandbox "$dir"
@@ -1502,8 +1612,6 @@ check "gateway_accepted_programmed reflects both conditions" \
   gateway_accepted_programmed_true_and_false
 check "wait_gateway_programmed succeeds when programmed, fails naming context" \
   wait_gateway_programmed_success_and_failure
-check "assert_http_body passes on exact body, fails on mismatch" \
-  assert_http_body_matches_and_mismatches
 check "assert_http_404 passes on 404, fails on any other code" \
   assert_http_404_passes_and_fails
 
@@ -1526,7 +1634,7 @@ orchestrator_extended_list_ok() {
     2> /dev/null)
   status=$?
   [ "$status" -eq 0 ] || return 1
-  [ "$out" = $'install\nprogramming\nhttp-routing\nupgrade\ntls' ]
+  [ "$out" = $'install\nprogramming\nhttp-routing\nupgrade\ntls\nexternal' ]
 }
 
 orchestrator_unknown_scenario_fails() {

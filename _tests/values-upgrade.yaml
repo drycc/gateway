@@ -1,12 +1,14 @@
 # Live E2E values for the upgrade scenario: the base echo app plus a second
-# app (e2e-echo-2) that helm upgrade adds and then removes. cert-manager stays
-# off so the upgrade never touches the chart's TLS resources; the upgrade
-# scenario runs before tls in the extended profile for the same reason.
+# app (e2e-echo-2) that helm upgrade adds and then removes. The self-signed
+# issuer issues immediately, so an upgrade must keep the Certificate Ready and
+# the HTTPS data plane serving. The upgrade scenario runs before tls in the
+# extended profile so its chart upgrades never revert the test-only Issuer the
+# ACME scenario substitutes.
 gatewayClass: eg
 
 global:
   platformDomain: example.test
-  certManagerEnabled: false
+  certificateIssuer: selfSigned
 
 apps:
 - name: e2e-echo

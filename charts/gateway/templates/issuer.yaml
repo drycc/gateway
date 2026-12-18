@@ -1,9 +1,14 @@
-{{- if .Values.global.certManagerEnabled}}
+{{- $issuer := .Values.global.certificateIssuer | default "" }}
+{{- if not (has $issuer (list "acme" "selfSigned" "external")) }}
+{{- fail (printf "global.certificateIssuer must be 'acme', 'selfSigned', or 'external', got %q" $issuer) }}
+{{- end }}
+{{- if ne $issuer "external" }}
 apiVersion: cert-manager.io/v1
 kind: Issuer
 metadata:
   name: drycc-issuer
 spec:
+{{- if eq $issuer "acme" }}
   acme:
     # Email address used for ACME registration
     email: "{{ .Values.global.email }}"
@@ -28,4 +33,10 @@ spec:
           - group: gateway.networking.k8s.io
             kind: Gateway
             name: drycc-gateway
+{{- else }}
+  # The domain cannot complete a public ACME challenge (for example a private
+  # IP name); cert-manager issues the certificate from its own self-signed
+  # issuer. Clients see a certificate warning unless they trust it explicitly.
+  selfSigned: {}
+{{- end }}
 {{- end }}

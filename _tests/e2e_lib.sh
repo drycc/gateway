@@ -206,7 +206,9 @@ EOF
 
 install_chart() {
   log "install charts/gateway into $GATEWAY_NAMESPACE"
-  # Installing the chart creates the Gateway, which spawns the Envoy data
+  # The chart always renders its Certificate/Issuer and HTTPS listeners, so
+  # cert-manager must already be installed (install_cert_manager runs first).
+  # Installing the chart also creates the Gateway, which spawns the Envoy data
   # plane; preload its image for the same egress reason as the controller.
   kind_load_image "$EG_ENVOY_IMAGE"
   helm upgrade --install gateway "$REPO_ROOT/charts/gateway" \
@@ -248,15 +250,65 @@ install_cert_manager() {
     --wait --timeout 300s
 }
 
-# install_chart_tls installs the chart with cert-manager enabled. It is an
-# idempotent upgrade --install, so it both creates the TLS resources on a fresh
-# cluster and adds them to an existing core (cert-manager-off) release.
+# install_chart_tls installs the chart with the ACME issuer selected
+# (values-tls.yaml). The default profile already serves HTTPS with the
+# self-signed issuer; this variant locks the ACME issuer wiring for the
+# extended tls scenario. It is an idempotent upgrade --install.
 install_chart_tls() {
-  log "install charts/gateway into $GATEWAY_NAMESPACE with cert-manager enabled"
+  log "install charts/gateway into $GATEWAY_NAMESPACE with the ACME issuer"
   kind_load_image "$EG_ENVOY_IMAGE"
   helm upgrade --install gateway "$REPO_ROOT/charts/gateway" \
     -n "$GATEWAY_NAMESPACE" --create-namespace \
     -f "$REPO_ROOT/_tests/values-tls.yaml"
+}
+
+# install_chart_external installs the chart with an operator-provided
+# certificate selected (values-external.yaml). The chart renders no Issuer or
+# Certificate; the harness creates one through cert-manager first (or after,
+# on a fresh cluster) so the listener has a Secret.
+install_chart_external() {
+  log "install charts/gateway into $GATEWAY_NAMESPACE with an external certificate"
+  kind_load_image "$EG_ENVOY_IMAGE"
+  helm upgrade --install gateway "$REPO_ROOT/charts/gateway" \
+    -n "$GATEWAY_NAMESPACE" --create-namespace \
+    -f "$REPO_ROOT/_tests/values-external.yaml"
+}
+
+# create_external_certificate: issue the certificate the external-mode chart
+# expects through cert-manager. The Certificate is named drycc-tls so the
+# chart's listeners resolve it, but it is not owned by the Helm release; the
+# chart must not manage it.
+create_external_certificate() {
+  log "create Issuer/e2e-external and Certificate/drycc-tls for external mode"
+  kubectl apply -f - << EOF
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: e2e-external
+  namespace: $GATEWAY_NAMESPACE
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: drycc-tls
+  namespace: $GATEWAY_NAMESPACE
+spec:
+  dnsNames:
+  - echo.example.test
+  issuerRef:
+    kind: Issuer
+    name: e2e-external
+  secretName: drycc-tls
+EOF
+}
+
+# chart_issuer_absent: external mode must not render the chart-owned Issuer.
+chart_issuer_absent() {
+  local out
+  out=$(kubectl -n "$GATEWAY_NAMESPACE" get issuer drycc-issuer 2>&1) && return 1
+  printf '%s' "$out" | grep -q 'NotFound'
 }
 
 # upgrade_chart <values-file>: helm upgrade --install the chart with the given
@@ -272,11 +324,11 @@ upgrade_chart() {
     -f "$values" --wait --timeout 10m
 }
 
-# use_test_issuer: TEST-ONLY issuer substitution. The chart ships an ACME
-# (Let's Encrypt HTTP01) Issuer; a kind cluster has no public ingress, so
+# use_test_issuer: TEST-ONLY issuer substitution for the ACME scenario. When
+# the chart selects the ACME Issuer, a kind cluster has no public ingress, so
 # HTTP01 can never complete. Delete the chart's Issuer/drycc-issuer (and any
 # CertificateRequest/Order the ACME issuer already started) and recreate a
-# selfSigned Issuer under the same name so Certificate/drycc-auto-tls issues
+# selfSigned Issuer under the same name so Certificate/drycc-tls issues
 # immediately. This never touches the chart's production defaults; production
 # keeps the ACME issuer. A later helm upgrade re-creates the ACME Issuer, so
 # callers re-run this after any chart (re)install.
@@ -284,7 +336,7 @@ use_test_issuer() {
   log "replace ACME Issuer/drycc-issuer with a test-only selfSigned Issuer"
   kubectl -n "$GATEWAY_NAMESPACE" delete issuer drycc-issuer --ignore-not-found
   kubectl -n "$GATEWAY_NAMESPACE" delete certificaterequest,order \
-    -l cert-manager.io/certificate-name=drycc-auto-tls --ignore-not-found
+    -l cert-manager.io/certificate-name=drycc-tls --ignore-not-found
   kubectl apply -f - << EOF
 apiVersion: cert-manager.io/v1
 kind: Issuer
@@ -326,6 +378,10 @@ wait_gateway_programmed() {
     || fail "Gateway/drycc-gateway not Accepted=True and Programmed=True ${context}within ${timeout}s"
 }
 
+# listenerset_accepted_with_echo_listener: the ListenerSet is Accepted and
+# carries both the HTTP and HTTPS listeners for the echo app. Plaintext
+# traffic reaches Envoy through the redirect route on the HTTP listener, and
+# the service route only attaches to the HTTPS listener.
 listenerset_accepted_with_echo_listener() {
   kubectl -n "$GATEWAY_NAMESPACE" get listenerset drycc-listenerset -o json 2> /dev/null \
     | python3 -c '
@@ -335,7 +391,7 @@ conds = ls.get("status", {}).get("conditions", [])
 if not any(c["type"] == "Accepted" and c["status"] == "True" for c in conds):
     sys.exit(1)
 names = [l["name"] for l in ls.get("spec", {}).get("listeners", [])]
-sys.exit(0 if "http-80-e2e-echo" in names else 1)
+sys.exit(0 if "http-80-e2e-echo" in names and "https-443-e2e-echo" in names else 1)
 '
 }
 
@@ -376,11 +432,11 @@ httproute_owned_by_release() {
     -o jsonpath='{.metadata.labels.release}' 2> /dev/null)" = "gateway" ]
 }
 
-# certificate_ready: Certificate/drycc-auto-tls has Ready=True. With the
+# certificate_ready: Certificate/drycc-tls has Ready=True. With the
 # test-only selfSigned Issuer this converges quickly; a bounded wait still
 # guards against a webhook or controller that never issues.
 certificate_ready() {
-  [ "$(kubectl -n "$GATEWAY_NAMESPACE" get certificate drycc-auto-tls \
+  [ "$(kubectl -n "$GATEWAY_NAMESPACE" get certificate drycc-tls \
     -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2> /dev/null)" = "True" ]
 }
 
@@ -388,16 +444,16 @@ certificate_ready() {
 # Envoy Gateway only programs the HTTPS listener once this Secret resolves.
 tls_secret_present() {
   local crt key
-  crt=$(kubectl -n "$GATEWAY_NAMESPACE" get secret drycc-auto-tls \
+  crt=$(kubectl -n "$GATEWAY_NAMESPACE" get secret drycc-tls \
     -o jsonpath='{.data.tls\.crt}' 2> /dev/null) || return 1
-  key=$(kubectl -n "$GATEWAY_NAMESPACE" get secret drycc-auto-tls \
+  key=$(kubectl -n "$GATEWAY_NAMESPACE" get secret drycc-tls \
     -o jsonpath='{.data.tls\.key}' 2> /dev/null) || return 1
   [ -n "$crt" ] && [ -n "$key" ]
 }
 
 # gateway_https_listener_programmed: the Gateway-level https-443 listener is
 # Programmed=True (and Accepted=True when that condition is present). The
-# chart gives this listener the same drycc-auto-tls certificateRef as the
+# chart gives this listener the same drycc-tls certificateRef as the
 # ListenerSet's HTTPS listener; without TLS, Envoy Gateway marks it Invalid
 # per-listener. This locks the chart's Gateway-level TLS wiring.
 gateway_https_listener_programmed() {
@@ -420,7 +476,7 @@ sys.exit(1)
 # listenerset_https_listener_programmed: the ListenerSet is Accepted and its
 # https-443-e2e-echo listener is Programmed with at least one attached route.
 # This is the hostname-specific serving entry point for TLS traffic (it
-# carries the drycc-auto-tls certificateRef); the Gateway-level https-443
+# carries the drycc-tls certificateRef); the Gateway-level https-443
 # listener carries the same certificate and is asserted separately by
 # gateway_https_listener_programmed.
 listenerset_https_listener_programmed() {
@@ -454,6 +510,28 @@ for parent in route.get("status", {}).get("parents", []):
             sys.exit(0)
 sys.exit(1)
 '
+}
+
+# httproute_redirect_parent_ready [name]: the app's <name>-https-redirect route
+# parent on the http-80-<name> listener is Accepted and ResolvedRefs. The
+# redirect route never carries backendRefs; the render gate asserts its filter
+# shape, and this step proves Envoy accepted its attachment.
+httproute_redirect_parent_ready() {
+  local name=${1:-e2e-echo-https-redirect}
+  local app=${name%-https-redirect}
+  local section="http-80-$app"
+  kubectl -n "$GATEWAY_NAMESPACE" get httproute "$name" -o json 2> /dev/null \
+    | python3 -c '
+import json, sys
+name, section = sys.argv[1], sys.argv[2]
+route = json.load(sys.stdin)
+for parent in route.get("status", {}).get("parents", []):
+    if parent.get("parentRef", {}).get("sectionName") == section:
+        conds = {c["type"]: c["status"] for c in parent.get("conditions", [])}
+        if conds.get("Accepted") == "True" and conds.get("ResolvedRefs") == "True":
+            sys.exit(0)
+sys.exit(1)
+' "$name" "$section"
 }
 
 # The Envoy data plane is discovered by the owning-gateway label, never by a
@@ -531,11 +609,13 @@ envoy_http_responding() {
 
 # port_forward_envoy: forward local PORT_FORWARD_LOCAL_PORT to the
 # data-plane Service port 80 in the background, record the PID for cleanup,
-# and wait until / responds. Restartable via restart_port_forward.
+# and wait until / responds. Restartable via restart_port_forward. Replaces an
+# earlier TLS forward so the harness keeps a single forward at a time.
 port_forward_envoy() {
   require_cmd curl
   local svc
   svc=$(envoy_service)
+  stop_port_forward
   log "port-forward service/$svc $PORT_FORWARD_LOCAL_PORT:80 in $GATEWAY_NAMESPACE"
   kubectl -n "$GATEWAY_NAMESPACE" port-forward "service/$svc" \
     "$PORT_FORWARD_LOCAL_PORT:80" > "$E2E_TMP/port-forward.log" 2>&1 &
@@ -563,30 +643,6 @@ stop_port_forward() {
   fi
 }
 
-# assert_http_body <hostname> <expected> <context>: GET / through the forwarded
-# Envoy HTTP port with the given Host header must return exactly <expected>.
-# If the forward died (a rollout can kill it), restart and retry once. Shared
-# by http-routing and the upgrade scenario so the positive assertion is
-# identical everywhere.
-assert_http_body() {
-  local hostname=$1 expected=$2 context=$3
-  local body
-  if ! body=$(curl -fsS --max-time 10 -H "Host: $hostname" \
-    "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" 2> "$E2E_TMP/http-curl.err"); then
-    warn "$context: request failed; restarting port-forward and retrying"
-    restart_port_forward
-    body=$(curl -fsS --max-time 10 -H "Host: $hostname" \
-      "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" 2> "$E2E_TMP/http-curl.err") \
-      || fail "$context: GET / with Host $hostname failed: $(cat "$E2E_TMP/http-curl.err")"
-  fi
-  # http-echo terminates the text with a newline; command substitution strips
-  # it, so compare the body to the exact -text string.
-  if [ "$body" != "$expected" ]; then
-    fail "$context: body mismatch for Host $hostname: expected '$expected', got '$body'"
-  fi
-  log "$context: Host $hostname returned '$expected'"
-}
-
 # assert_http_404 <hostname> <context>: a hostname with no programmed route
 # must be rejected with 404 through the forwarded Envoy HTTP port. Restarts the
 # forward once if it cannot connect. The upgrade scenario uses it to prove a
@@ -608,6 +664,65 @@ assert_http_404() {
     fail "$context: Host $hostname expected HTTP 404, got $code (body: $body)"
   fi
   log "$context: Host $hostname returned 404"
+}
+
+# assert_http_redirects_to_https <hostname> <context>: the forwarded HTTP port
+# must answer 301 with a Location on the same host over HTTPS. Platform routes
+# carry no backendRefs on port 80, so any other response means either the
+# redirect route is missing or a backend is still attached to the HTTP
+# listener. Restarts the forward once if it cannot connect.
+assert_http_redirects_to_https() {
+  local hostname=$1 context=$2
+  local result code target expected
+  expected="https://$hostname/"
+  result=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 10 \
+    -H "Host: $hostname" "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" \
+    2> "$E2E_TMP/http-redirect.err") || result="000 "
+  code=${result%% *}
+  target=${result#* }
+  if [ "$code" = "000" ]; then
+    warn "$context: could not connect; restarting port-forward and retrying"
+    restart_port_forward
+    result=$(curl -s -o /dev/null -w '%{http_code} %{redirect_url}' --max-time 10 \
+      -H "Host: $hostname" "http://127.0.0.1:$PORT_FORWARD_LOCAL_PORT/" \
+      2> "$E2E_TMP/http-redirect.err") || result="000 "
+    code=${result%% *}
+    target=${result#* }
+  fi
+  if [ "$code" != "301" ]; then
+    fail "$context: Host $hostname expected HTTP 301, got $code"
+  fi
+  case "$target" in
+    "$expected" | "${expected}"*) ;;
+    *)
+      fail "$context: Host $hostname expected a redirect to $expected, got '$target'"
+      ;;
+  esac
+  log "$context: Host $hostname redirected to $target"
+}
+
+# assert_https_body <hostname> <expected> <context>: GET / through the
+# forwarded TLS port with SNI/Host <hostname> must return exactly <expected>.
+# -k accepts the platform certificate (self-signed in the default profile);
+# --resolve pins the hostname to the forwarded port. Restarts the TLS forward
+# once if the connection died during a rollout.
+assert_https_body() {
+  local hostname=$1 expected=$2 context=$3
+  local body
+  if ! body=$(curl -fsSk --max-time 10 \
+    --resolve "$hostname:$PORT_FORWARD_TLS_LOCAL_PORT:127.0.0.1" \
+    "https://$hostname:$PORT_FORWARD_TLS_LOCAL_PORT/" 2> "$E2E_TMP/https-curl.err"); then
+    warn "$context: HTTPS request failed; restarting TLS port-forward and retrying"
+    port_forward_envoy_tls
+    body=$(curl -fsSk --max-time 10 \
+      --resolve "$hostname:$PORT_FORWARD_TLS_LOCAL_PORT:127.0.0.1" \
+      "https://$hostname:$PORT_FORWARD_TLS_LOCAL_PORT/" 2> "$E2E_TMP/https-curl.err") \
+      || fail "$context: HTTPS GET / with Host $hostname failed: $(cat "$E2E_TMP/https-curl.err")"
+  fi
+  if [ "$body" != "$expected" ]; then
+    fail "$context: HTTPS body mismatch for $hostname: expected '$expected', got '$body'"
+  fi
+  log "$context: HTTPS $hostname returned '$expected'"
 }
 
 # Local port the Envoy data-plane Service port 443 is forwarded to. The tls

@@ -1,11 +1,12 @@
-# Live E2E values for charts/gateway: one HTTP echo app, cert-manager off.
-# The chart routes use namespace-local backendRefs, so the release and the
-# echo backend share the drycc-gateway namespace.
+# Live E2E values for charts/gateway: one HTTP echo app. The chart always
+# serves HTTPS with the self-signed issuer here, so the core profile exercises
+# the self-signed certificate, the HTTPS listener, and the HTTP-to-HTTPS
+# redirect without a public ACME endpoint.
 gatewayClass: eg
 
 global:
   platformDomain: example.test
-  certManagerEnabled: false
+  certificateIssuer: selfSigned
 
 apps:
 - name: e2e-echo

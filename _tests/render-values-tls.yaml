@@ -1,10 +1,10 @@
-# Values for the static render gate with cert-manager enabled: asserts the
-# https-443 listeners, TLS certificateRefs, Certificate, and Issuer.
+# Values for the static render gate with the ACME issuer selected: asserts the
+# https-443 listeners, TLS certificateRefs, Certificate, and the ACME Issuer.
 gatewayClass: eg
 
 global:
   platformDomain: example.test
-  certManagerEnabled: true
+  certificateIssuer: acme
 
 apps:
 - name: e2e-echo

@@ -40,13 +40,13 @@ scope. There is no repeatable Gateway-owned gate.
 ## 3. Goals
 
 - A PR-sized static gate runs `helm lint`/`helm template` for the default and
-  cert-manager-enabled value sets and asserts the API versions, gateway,
+  self-signed (default) and ACME value sets and asserts the API versions, gateway,
   listeners, listener set, and route parent references.
 - `make test-e2e` installs the real chart into a disposable kind cluster with
   real Envoy Gateway, Gateway API CRDs, cert-manager, and a real backend.
 - Core asserts GatewayClass acceptance, Gateway programming, ListenerSet and
   route status, and a real HTTP request through Envoy to the backend.
-- Extended asserts TLS issuance and HTTPS, an upgrade that adds and removes
+- Core asserts self-signed TLS issuance, HTTP-to-HTTPS redirection and HTTPS; extended asserts an upgrade that adds and removes
   routes without losing programming, and idempotent re-application.
 - Failures leave diagnostics. The suite is self-contained in this repository.
 - Publication depends on both the static gate and the E2E result.
@@ -75,7 +75,7 @@ scope. There is no repeatable Gateway-owned gate.
 - Gateway API standard channel CRDs, rendered from the bundled
   `gateway-crds-helm` chart and applied with `kubectl apply --server-side`,
   matching Workflow `install_gateway`.
-- cert-manager is required only by the extended TLS profile.
+- cert-manager is required by every profile: the chart always renders its Issuer and Certificate, and the self-signed issuer must reconcile for HTTPS to serve.
 - The chart renders `Gateway`, `ListenerSet`, `HTTPRoute`/`TCPRoute`/`UDPRoute`,
   and optionally `Certificate` and `Issuer`. Every route uses
   `gateway.networking.k8s.io/v1`.
@@ -103,22 +103,22 @@ because a static gate alone would have missed every failure mode named in §2.
 
 Add a PR-facing pipeline with a `test` step:
 
-- `helm lint charts/gateway` with default and cert-manager-enabled values.
+- `helm lint charts/gateway` with self-signed (default) and ACME values.
 - `helm template` with `gatewayClass=eg`, `global.platformDomain=example.test`,
-  and a minimal `apps` list, twice: default and
-  `global.certManagerEnabled=true`.
+  and a minimal `apps` list, twice: self-signed (default) and
+  `global.certificateIssuer=acme`.
 - Assertions over the rendered YAML:
   - every `kind: *Route` has `apiVersion: gateway.networking.k8s.io/v1`;
   - `Gateway/drycc-gateway` exists with `gatewayClassName: eg`,
     `allowedListeners.namespaces.from: All`, an `http-80` listener, and an
-    `https-443` listener only when cert-manager is enabled, carrying
-    `tls.mode: Terminate` and a `drycc-auto-tls` certificateRef;
+    `https-443` listeners unconditionally, carrying
+    `tls.mode: Terminate` and a `drycc-tls` certificateRef;
   - `ListenerSet/drycc-listenerset` has a `parentRef` to `drycc-gateway` and a
     listener per HTTP app;
   - `HTTPRoute` objects point at the `ListenerSet` with the expected
     `sectionName`; non-HTTP routes point at the `Gateway` with the expected
     `sectionName`;
-  - with cert-manager enabled, `Certificate/drycc-auto-tls` includes every app
+  - `Certificate/drycc-tls` includes every app
     hostname and `Issuer/drycc-issuer` exists;
   - no template references a hardcoded cluster domain.
 - Optional best-effort: `kubeconform -strict -ignore-missing-schemas` for the
@@ -188,7 +188,7 @@ Python HTTP client because there is no browser flow, cookie jar, or token.
 The implemented extended run order is
 `install programming http-routing upgrade tls`: the three core scenarios
 run first, then `upgrade`, then `tls`. `upgrade` runs before `tls` because
-the chart upgrades it performs (cert-manager off) would otherwise re-create
+the chart upgrades it performs (self-signed mode) would otherwise re-create
 the chart's ACME Issuer and revert the test-only selfSigned Issuer the `tls`
 scenario substitutes.
 
@@ -203,15 +203,15 @@ scenario substitutes.
      regressions across successive upgrades.
 5. `tls`
    - Install cert-manager with Gateway API support enabled.
-   - Install the chart with `global.certManagerEnabled=true`.
+   - Install the chart with `global.certificateIssuer=acme`.
    - Delete the chart's ACME `Issuer/drycc-issuer` and create a `selfSigned`
      Issuer under the same name, for the test cluster only, because kind
      cannot satisfy ACME HTTP01. The chart's production defaults are
      unchanged. The Certificate, its `dnsNames`, the ListenerSet
      `certificateRefs`, and the HTTPS listener remain the chart's own
      objects.
-   - Assert `Certificate/drycc-auto-tls` becomes `Ready`, the
-     `drycc-auto-tls` Secret exists, the Gateway-level `https-443` listener
+   - Assert `Certificate/drycc-tls` becomes `Ready`, the
+     `drycc-tls` Secret exists, the HTTP listener redirects to HTTPS, the Gateway-level `https-443` listener
      is Programmed, and the ListenerSet HTTPS listener is Programmed with
      attached routes.
    - Port-forward the Envoy Service and assert `curl -k` with
@@ -242,9 +242,9 @@ scenario substitutes.
   production defaults are unchanged. The issuance and HTTPS assertions still
   target the chart's own Certificate, Secret, ListenerSet listener, and live
   traffic — only the Issuer is substituted. The suite also asserts the
-  Gateway-level `https-443` listener is Programmed: the chart gives it the
-  same `drycc-auto-tls` certificateRef as the ListenerSet listener, so an
-  HTTPS listener without TLS can never regress unnoticed.
+  Gateway-level `https-443` listener is Programmed in every profile: the chart gives it the
+  same `drycc-tls` certificateRef as the ListenerSet listener, so an
+  HTTPS listener without TLS can never regress unnoticed. The redirect route's HTTP parent is asserted too.
 
 ### 8.6 Diagnostics and cleanup
 
@@ -328,7 +328,7 @@ These are my calls, open to correction:
   and the Gateway's `Accepted=True` condition carried reason
   `ListenersNotValid`, while the ListenerSet's `https-443-<app>` listener
   served TLS. The chart now gives the Gateway-level listener the same
-  `drycc-auto-tls` certificateRef (`tls.mode: Terminate`) as the ListenerSet
+  `drycc-tls` certificateRef (`tls.mode: Terminate`) as the ListenerSet
   listener. The render gate asserts that wiring in cert-manager mode, and
   the e2e `tls` scenario asserts the Gateway-level `https-443` listener is
   Programmed (and Accepted when that condition is present), alongside the
@@ -339,12 +339,12 @@ These are my calls, open to correction:
 
 The implemented scenario order is
 `install → programming → http-routing → upgrade → tls` (upgrade before tls
-so the cert-manager-off chart upgrades never revert the test-only Issuer).
+so the self-signed chart upgrades never revert the test-only Issuer).
 
 1. Static render gate and PR pipeline.
 2. E2E harness, Envoy Gateway install, chart install, core status assertions
    (`install`, `programming`).
 3. Real HTTP routing and negative host (`http-routing`).
 4. Upgrade/idempotency (`upgrade`); TCP was considered but not implemented.
-5. TLS with the test-only issuer, HTTPS, and certificate readiness (`tls`).
+5. ACME issuer wiring with the test-only selfSigned substitution, HTTPS, and certificate readiness (`tls`).
 6. E2E CI, publication gating, evidence record, and design status.

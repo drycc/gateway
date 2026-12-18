@@ -1,8 +1,7 @@
-
 # GatewayClass is cluster-scoped resource defined by the infrastructure provider.
 gatewayClass: ""
 
-# acme configuration takes effect if and only if certManagerEnabled is true
+# acme configuration takes effect if and only if certificateIssuer is acme
 acme:
   server: https://acme-v02.api.letsencrypt.org/directory
   #  EAB credentials
@@ -55,5 +54,19 @@ global:
   #
   # This will be the hostname that is used to build endpoints such as "drycc.$HOSTNAME"
   platformDomain: ""
-  # Whether certManagerEnabled is true to automatically generate drycc certificates
-  certManagerEnabled: false
+  # How the platform certificate is issued. Every platform endpoint serves
+  # HTTPS; this selects the issuer only.
+  #
+  #   acme       publicly trusted certificate from the acme server below; the
+  #              platform domain must be reachable for HTTP-01 validation
+  #   selfSigned cert-manager self-signed certificate for clusters whose
+  #              domain cannot complete a public ACME challenge (for example
+  #              private IP names); clients see a certificate warning unless
+  #              they trust it explicitly
+  #   external   an operator-provided certificate, for a CA that is neither
+  #              ACME nor self-signed (for example a GeoTrust/DigiCert
+  #              purchase); create Secret drycc-tls with tls.crt (leaf
+  #              plus intermediates) and tls.key before installing. The chart
+  #              renders no Issuer or Certificate; renew by replacing the
+  #              Secret and restarting the component Pods that trust it.
+  certificateIssuer: selfSigned

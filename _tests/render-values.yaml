@@ -1,10 +1,11 @@
 # Values for the static render gate: one HTTP app and one TCP app so both
-# route parentRef shapes (ListenerSet and Gateway) are asserted.
+# route parentRef shapes (ListenerSet and Gateway) are asserted. Issuer defaults
+# to self-signed, so the gate asserts TLS without a public ACME endpoint.
 gatewayClass: eg
 
 global:
   platformDomain: example.test
-  certManagerEnabled: false
+  certificateIssuer: selfSigned
 
 apps:
 - name: e2e-echo

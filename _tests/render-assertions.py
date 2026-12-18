@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Static render assertions for the Drycc gateway chart.
 
-Usage: render-assertions.py --mode default|cert-manager <rendered.yaml>
+Usage: render-assertions.py --mode self-signed|acme|external <rendered.yaml>
 
 Standard library only. The CI exec agent has python3 but no venv/ensurepip or
 PyPI access, so this gate must not depend on PyYAML. Helm's output for this
@@ -20,12 +20,14 @@ GATEWAY_GROUP = "gateway.networking.k8s.io"
 ROUTE_API_VERSION = "gateway.networking.k8s.io/v1"
 GATEWAY_NAME = "drycc-gateway"
 LISTENERSET_NAME = "drycc-listenerset"
-CERTIFICATE_NAME = "drycc-auto-tls"
+CERTIFICATE_NAME = "drycc-tls"
 ISSUER_NAME = "drycc-issuer"
 HTTP_APP = "e2e-echo"
+REDIRECT_NAME = HTTP_APP + "-https-redirect"
 HTTP_HOSTNAME = "echo.example.test"
 TCP_APP = "e2e-tcp"
 TCP_SECTION = "tcp-9000"
+MODES = ("self-signed", "acme", "external")
 
 
 def _indent(line):
@@ -162,7 +164,23 @@ def _listener_map(doc, violations, label):
     return listeners
 
 
-def _check_gateway(mode, docs, violations):
+def _check_https_listener(item, label, violations):
+    if _field(item, "protocol") != "HTTPS":
+        violations.append("%s: protocol must be 'HTTPS'" % label)
+    # An HTTPS listener without TLS is marked Invalid per-listener by Envoy
+    # Gateway; it must carry the platform certificate.
+    if _field(item, "mode") != "Terminate":
+        violations.append(
+            "%s: tls.mode must be 'Terminate', got %r"
+            % (label, _field(item, "mode")))
+    if not re.search(r"(?m)^\s*name:\s*%s\s*$" % re.escape(CERTIFICATE_NAME),
+                     item):
+        violations.append(
+            "%s: tls.certificateRefs must reference %s"
+            % (label, CERTIFICATE_NAME))
+
+
+def _check_gateway(docs, violations):
     gateway = _one(docs, "Gateway", GATEWAY_NAME, violations)
     if gateway is None:
         return
@@ -178,35 +196,16 @@ def _check_gateway(mode, docs, violations):
     listeners = _listener_map(gateway, violations, "Gateway/%s" % GATEWAY_NAME)
     if "http-80" not in listeners:
         violations.append("Gateway/%s: missing http-80 listener" % GATEWAY_NAME)
-    if mode == "cert-manager":
-        if "https-443" not in listeners:
-            violations.append(
-                "Gateway/%s: missing https-443 listener in cert-manager mode"
-                % GATEWAY_NAME)
-        else:
-            item = listeners["https-443"]
-            if _field(item, "protocol") != "HTTPS":
-                violations.append(
-                    "Gateway/%s: https-443 protocol must be 'HTTPS'" % GATEWAY_NAME)
-            # An HTTPS listener without TLS is marked Invalid per-listener by
-            # Envoy Gateway; it must carry the same certificate as the
-            # ListenerSet's HTTPS listener.
-            if _field(item, "mode") != "Terminate":
-                violations.append(
-                    "Gateway/%s: https-443 tls.mode must be 'Terminate', got %r"
-                    % (GATEWAY_NAME, _field(item, "mode")))
-            if not re.search(r"(?m)^\s*name:\s*%s\s*$" % re.escape(CERTIFICATE_NAME),
-                             item):
-                violations.append(
-                    "Gateway/%s: https-443 tls.certificateRefs must reference %s"
-                    % (GATEWAY_NAME, CERTIFICATE_NAME))
-    if mode == "default" and "https-443" in listeners:
+    if "https-443" not in listeners:
         violations.append(
-            "Gateway/%s: https-443 listener must not render in default mode"
-            % GATEWAY_NAME)
+            "Gateway/%s: missing https-443 listener" % GATEWAY_NAME)
+    else:
+        _check_https_listener(listeners["https-443"],
+                              "Gateway/%s https-443" % GATEWAY_NAME,
+                              violations)
 
 
-def _check_listenerset(mode, docs, violations):
+def _check_listenerset(docs, violations):
     listenerset = _one(docs, "ListenerSet", LISTENERSET_NAME, violations)
     if listenerset is None:
         return
@@ -224,26 +223,15 @@ def _check_listenerset(mode, docs, violations):
     if http_name not in listeners:
         violations.append(
             "ListenerSet/%s: missing %s listener" % (LISTENERSET_NAME, http_name))
-    if mode == "cert-manager":
-        if https_name not in listeners:
-            violations.append(
-                "ListenerSet/%s: missing %s listener in cert-manager mode"
-                % (LISTENERSET_NAME, https_name))
-        else:
-            item = listeners[https_name]
-            if _field(item, "mode") != "Terminate":
-                violations.append(
-                    "ListenerSet/%s: %s tls.mode must be 'Terminate'"
-                    % (LISTENERSET_NAME, https_name))
-            if not re.search(r"(?m)^\s*name:\s*%s\s*$" % re.escape(CERTIFICATE_NAME),
-                             item):
-                violations.append(
-                    "ListenerSet/%s: %s tls.certificateRefs must reference %s"
-                    % (LISTENERSET_NAME, https_name, CERTIFICATE_NAME))
-    elif https_name in listeners:
+    if https_name not in listeners:
         violations.append(
-            "ListenerSet/%s: %s listener must not render in default mode"
+            "ListenerSet/%s: missing %s listener"
             % (LISTENERSET_NAME, https_name))
+    else:
+        _check_https_listener(
+            listeners[https_name],
+            "ListenerSet/%s %s" % (LISTENERSET_NAME, https_name),
+            violations)
 
 
 def _check_parent_refs(route, expected_kind, expected_name, sections, label,
@@ -273,14 +261,37 @@ def _check_parent_refs(route, expected_kind, expected_name, sections, label,
                 "%s: missing parentRef with sectionName %s" % (label, section))
 
 
-def _check_routes(mode, docs, violations):
+def _check_redirect_route(docs, violations):
+    redirect = _one(docs, "HTTPRoute", REDIRECT_NAME, violations)
+    if redirect is None:
+        return
+    label = "HTTPRoute/%s" % REDIRECT_NAME
+    _check_parent_refs(redirect, "ListenerSet", LISTENERSET_NAME,
+                       {"http-80-%s" % HTTP_APP}, label, violations)
+    if "backendRefs" in redirect:
+        violations.append(
+            "%s: must not carry backendRefs (redirect only)" % label)
+    if not re.search(r"(?m)^\s*(?:-\s*)?type:\s*RequestRedirect\s*$",
+                     redirect):
+        violations.append("%s: missing RequestRedirect filter" % label)
+    if not re.search(r"(?m)^\s*scheme:\s*https\s*$", redirect):
+        violations.append("%s: RequestRedirect scheme must be 'https'" % label)
+    if not re.search(r"(?m)^\s*statusCode:\s*301\s*$", redirect):
+        violations.append("%s: RequestRedirect statusCode must be 301" % label)
+    if not re.search(r"(?m)^\s*port:\s*443\s*$", redirect):
+        violations.append("%s: RequestRedirect port must be 443" % label)
+
+
+def _check_routes(docs, violations):
     http_route = _one(docs, "HTTPRoute", HTTP_APP, violations)
     if http_route is not None:
-        sections = {"http-80-%s" % HTTP_APP}
-        if mode == "cert-manager":
-            sections.add("https-443-%s" % HTTP_APP)
         _check_parent_refs(http_route, "ListenerSet", LISTENERSET_NAME,
-                           sections, "HTTPRoute/%s" % HTTP_APP, violations)
+                           {"https-443-%s" % HTTP_APP},
+                           "HTTPRoute/%s" % HTTP_APP, violations)
+        if "backendRefs" not in http_route:
+            violations.append(
+                "HTTPRoute/%s: missing backendRefs" % HTTP_APP)
+    _check_redirect_route(docs, violations)
     tcp_route = _one(docs, "TCPRoute", TCP_APP, violations)
     if tcp_route is not None:
         _check_parent_refs(tcp_route, "Gateway", GATEWAY_NAME, {TCP_SECTION},
@@ -298,14 +309,13 @@ def _hostnames(docs):
     return names
 
 
-def _check_cert_manager(mode, docs, violations):
-    if mode == "default":
-        for doc in docs:
-            kind = _top(doc, "kind")
-            if kind in ("Certificate", "Issuer"):
+def _check_tls(mode, docs, violations):
+    if mode == "external":
+        for kind in ("Certificate", "Issuer"):
+            if _select(docs, kind):
                 violations.append(
-                    "%s/%s: must not render in default mode"
-                    % (kind, _metadata_name(doc)))
+                    "%s: external mode must not render cert-manager resources"
+                    % kind)
         return
     certificate = _one(docs, "Certificate", CERTIFICATE_NAME, violations)
     if certificate is not None:
@@ -326,12 +336,35 @@ def _check_cert_manager(mode, docs, violations):
             violations.append(
                 "Certificate/%s: issuerRef must target Issuer/%s"
                 % (CERTIFICATE_NAME, ISSUER_NAME))
-    _one(docs, "Issuer", ISSUER_NAME, violations)
+    issuer = _one(docs, "Issuer", ISSUER_NAME, violations)
+    if issuer is None:
+        return
+    spec = _block(issuer, r"^spec:", 0) or ""
+    has_acme = re.search(r"(?m)^  acme:", spec) is not None
+    has_self_signed = re.search(r"(?m)^  selfSigned:", spec) is not None
+    if mode == "acme":
+        if not has_acme:
+            violations.append(
+                "Issuer/%s: acme mode requires an acme block" % ISSUER_NAME)
+        if has_self_signed:
+            violations.append(
+                "Issuer/%s: acme mode must not render selfSigned" % ISSUER_NAME)
+    else:
+        if not has_self_signed:
+            violations.append(
+                "Issuer/%s: self-signed mode requires selfSigned: {}"
+                % ISSUER_NAME)
+        if has_acme:
+            violations.append(
+                "Issuer/%s: self-signed mode must not render acme"
+                % ISSUER_NAME)
 
 
 def check_render(mode, text):
     """Return a list of violation strings for a rendered helm output."""
     violations = []
+    if mode not in MODES:
+        return ["unknown mode %r; expected one of %s" % (mode, sorted(MODES))]
     docs = _documents(text)
     for doc in docs:
         kind = _top(doc, "kind") or ""
@@ -340,17 +373,16 @@ def check_render(mode, text):
                 "%s/%s: apiVersion must be %s, got %r"
                 % (kind, _metadata_name(doc), ROUTE_API_VERSION,
                    _top(doc, "apiVersion")))
-    _check_gateway(mode, docs, violations)
-    _check_listenerset(mode, docs, violations)
-    _check_routes(mode, docs, violations)
-    _check_cert_manager(mode, docs, violations)
+    _check_gateway(docs, violations)
+    _check_listenerset(docs, violations)
+    _check_routes(docs, violations)
+    _check_tls(mode, docs, violations)
     return violations
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", required=True,
-                        choices=("default", "cert-manager"))
+    parser.add_argument("--mode", required=True, choices=MODES)
     parser.add_argument("rendered", help="path to the helm template output")
     args = parser.parse_args(argv)
     with open(args.rendered, encoding="utf-8") as handle:

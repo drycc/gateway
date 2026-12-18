@@ -1,16 +1,16 @@
-# Live E2E values for charts/gateway with cert-manager enabled: the same
-# single HTTP echo app as values.yaml, plus the chart's TLS wiring
-# (https-443 listeners, Certificate/drycc-auto-tls, Issuer/drycc-issuer).
+# Live E2E values for charts/gateway with the ACME issuer selected: the same
+# single HTTP echo app as values.yaml, plus the ACME Issuer wiring. HTTPS is
+# always on; this scenario locks the ACME issuer path (the default profile
+# covers the self-signed issuer).
 #
-# The tls scenario replaces the chart's ACME Issuer with a test-only
-# selfSigned Issuer after install, because a kind cluster has no public
-# ingress and can never satisfy ACME HTTP01. The chart's production defaults
-# are unchanged; the substitution lives only in the harness.
+# A kind cluster has no public ingress and can never satisfy ACME HTTP01, so
+# the tls scenario replaces the chart's ACME Issuer with a test-only
+# selfSigned Issuer after install. The substitution lives only in the harness.
 gatewayClass: eg
 
 global:
   platformDomain: example.test
-  certManagerEnabled: true
+  certificateIssuer: acme
 
 apps:
 - name: e2e-echo
