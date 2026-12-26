@@ -3,7 +3,7 @@ appVersion: 1.0.0
 description: Drycc Gateway
 home: https://github.com/drycc/gateway
 maintainers:
-- email: team@drycc.cc
+- email: team@drycc.dev
   name: Team Drycc
 name: gateway
 version: v1.1.0
